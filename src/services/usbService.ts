@@ -936,6 +936,7 @@ const KB_USAGE = KB_USAGE_US;
 const CONSUMER_USAGE: Record<number, string> = {
   0x6F: 'Bri+', 0x70: 'Bri-',
   0xB5: 'Next', 0xB6: 'Prev', 0xB7: 'Stop', 0xCD: 'Play',
+  0xB8: 'Eject',
   0xE2: 'Mute', 0xE9: 'Vol+', 0xEA: 'Vol-',
   // AC_NEXT_KEYBOARD_LAYOUT_SELECT -- the macOS "🌐 Globe/fn" key
   // (dt-bindings/zmk/keys.h's GLOBE define).
@@ -2525,7 +2526,7 @@ const ZMK_TO_CONSUMER: Record<string, number> = {
   C_VOL_UP: 0xE9, C_VOL_DN: 0xEA, C_MUTE: 0xE2,
   C_PLAY_PAUSE: 0xCD, C_NEXT: 0xB5, C_PREV: 0xB6,
   C_BRI_UP: 0x6F, C_BRI_DN: 0x70,
-  C_APPS: 0x2A0, C_MISSION: 0x29F,
+  C_APPS: 0x2A0, C_MISSION: 0x29F, C_EJECT: 0xB8,
 };
 
 // Key picker entries (src/data/keycodes.ts) whose label is not one hidToLabel

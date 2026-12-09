@@ -128,6 +128,9 @@ export const KEYCODES: KeyCodeEntry[] = [
   // Spotlight "Apps" view since macOS 26) and 0x29F opens Mission Control.
   { code: 'KC_LAUNCHPAD', label: 'Apps', category: 'Media' },
   { code: 'KC_MISSION_CONTROL', label: 'Mission', category: 'Media' },
+  // Consumer 0xB8 (Eject). With Control+Shift held, macOS treats it as
+  // "put the displays to sleep".
+  { code: 'KC_EJCT', label: 'Eject', category: 'Media' },
 
   // Mouse
   { code: 'KC_MS_U', label: 'Mouse Up', category: 'Mouse' },
