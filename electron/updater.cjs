@@ -7,7 +7,11 @@
 // that waits for this process to exit, swaps the bundle and starts it again.
 const { app, dialog, shell } = require('electron')
 const path = require('node:path')
-const fs = require('node:fs')
+// original-fs, not node:fs: Electron's fs treats every app.asar as a folder,
+// so removing a staged or previous bundle with node:fs fails with ENOTEMPTY
+// on Contents/Resources (and cleanUpStaging used to leave that behind, which
+// then broke the next update's fresh-staging rm).
+const fs = require('original-fs')
 const { execFile, spawn } = require('node:child_process')
 const { promisify } = require('node:util')
 const { Readable, Transform } = require('node:stream')
