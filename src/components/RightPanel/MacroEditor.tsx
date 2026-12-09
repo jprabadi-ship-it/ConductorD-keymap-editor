@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { KeymapStore } from '../../store/useKeymapStore';
 import { MacroAction } from '../../types';
 import { writeMacroToDevice, isConnected, claimFreeMacroSlot, releaseMacroSlot, getFreeMacroSlots, saveChanges, registerMacroDeviceId, setMacro, computeMacroWireStepCount, MAX_MACRO_WIRE_STEPS } from '../../services/usbService';
@@ -53,6 +53,64 @@ const MACRO_KEY_CATEGORIES = [
   { name: 'IME', keys: 'LANG1 LANG2 LANG3 INT_RO INT_KANA INT_YEN'.split(' ') },
 ];
 
+const sanitizeMacroName = (v: string) => v.replace(/[^a-zA-Z0-9_]/g, '');
+
+// The physical key behind a keydown, as the ASCII character it is labeled
+// with -- used to turn what was typed in kana mode back into letters.
+function asciiForKeyCode(code: string, shift: boolean): string | null {
+  const letter = code.match(/^Key([A-Z])$/);
+  if (letter) return shift ? letter[1] : letter[1].toLowerCase();
+  const digit = code.match(/^(?:Digit|Numpad)([0-9])$/);
+  if (digit) return shift ? null : digit[1];
+  if (code === 'Minus' && shift) return '_';
+  if (code === 'IntlRo' && shift) return '_'; // JIS ろ key: Shift gives _
+  return null;
+}
+
+// Macro names are ASCII only, so a Japanese IME left in kana mode used to
+// make the field look dead (every composed character was stripped). While
+// the IME composes, show its text as-is and record the physical keys; on
+// commit, put the letters those keys carry in place of the kana -- the
+// same as if the IME had been in 英数 mode.
+function useAsciiNameInput(value: string, onCommit: (name: string) => void) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const keys = useRef<string[]>([]);
+  const before = useRef({ value: '', start: 0, end: 0 });
+  const composing = useRef(false);
+  const justCommitted = useRef(false);
+  return {
+    value: draft ?? value,
+    onKeyDown: (e: React.KeyboardEvent<HTMLInputElement>) => {
+      if (!(e.nativeEvent.isComposing || e.keyCode === 229)) return;
+      if (e.code === 'Backspace') { keys.current.pop(); return; }
+      const ch = asciiForKeyCode(e.code, e.shiftKey);
+      if (ch) keys.current.push(ch);
+    },
+    onCompositionStart: (e: React.CompositionEvent<HTMLInputElement>) => {
+      composing.current = true;
+      const el = e.currentTarget;
+      before.current = { value, start: el.selectionStart ?? value.length, end: el.selectionEnd ?? value.length };
+    },
+    onCompositionEnd: () => {
+      composing.current = false;
+      const { value: v, start, end } = before.current;
+      const typed = keys.current.join('');
+      keys.current = [];
+      setDraft(null);
+      justCommitted.current = true;
+      setTimeout(() => { justCommitted.current = false; }, 0);
+      onCommit(sanitizeMacroName(v.slice(0, start) + typed + v.slice(end)));
+    },
+    onChange: (e: React.ChangeEvent<HTMLInputElement>) => {
+      if (composing.current) { setDraft(e.target.value); return; }
+      // Safari sends the committed kana after compositionend; the commit
+      // above already replaced it.
+      if (justCommitted.current) return;
+      onCommit(sanitizeMacroName(e.target.value));
+    },
+  };
+}
+
 export function MacroEditor({ store }: Props) {
   const macro = store.selectedMacro;
   const idx = store.selectedMacroIndex;
@@ -60,6 +118,9 @@ export function MacroEditor({ store }: Props) {
   const [pickerSearch, setPickerSearch] = useState('');
   const [pickerCategory, setPickerCategory] = useState<string | null>(null);
   const [recording, setRecording] = useState(false);
+  const nameInputProps = useAsciiNameInput(macro?.name ?? '', name => {
+    if (idx !== null) store.updateMacro(idx, { name });
+  });
 
   // Record press/release separately so held keys (e.g. Cmd held while
   // tapping C) keep their real semantics; adjacent press+release of the
@@ -203,8 +264,9 @@ export function MacroEditor({ store }: Props) {
         <div className="config-label">Name</div>
         <input
           type="text"
-          value={macro.name}
-          onChange={e => store.updateMacro(idx, { name: e.target.value.replace(/[^a-zA-Z0-9_]/g, '') })}
+          spellCheck={false}
+          autoComplete="off"
+          {...nameInputProps}
           style={{ width: '100%' }}
           placeholder="macro_name"
         />
