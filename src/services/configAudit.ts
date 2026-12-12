@@ -185,6 +185,8 @@ export async function runConfigAudit(project: KeymapProject): Promise<AuditFindi
   const referencedMacros = new Set<string>();
   for (const layer of project.layers) {
     for (const key of layer.keys) {
+      // Switching a macro key's Type to None/Trans keeps the old `&name`.
+      if (key.binding.type !== 'basic') continue;
       const kc = key.binding.keyCode;
       if (kc?.startsWith('&') && kc.length > 1) {
         referencedMacros.add(kc.substring(1));

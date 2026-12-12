@@ -1001,3 +1001,27 @@ input:focus { border-color: var(--accent); }
   white-space: nowrap;
   transition: transform 0.25s ease, opacity 0.25s ease;
 }
+
+/* Write: keys that differ from the device (UnsyncedKeysDialog) */
+.unsynced-overlay {
+  position: fixed; inset: 0; z-index: 1000; padding: 16px;
+  display: flex; align-items: center; justify-content: center;
+  background: rgba(0, 0, 0, 0.6);
+}
+.unsynced-dialog {
+  display: flex; flex-direction: column; gap: 12px;
+  width: 100%; max-width: 560px; max-height: 85vh; padding: 24px;
+  background: var(--bg-secondary); color: var(--text-primary);
+  border: 1px solid var(--border); border-radius: 8px;
+  font-size: 13px; line-height: 1.6;
+}
+.unsynced-dialog h2 { margin: 0; font-size: 16px; }
+.unsynced-dialog h3 { margin: 0 0 4px; font-size: 12px; }
+.unsynced-dialog p { margin: 0; }
+.unsynced-list { min-height: 80px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
+.unsynced-list table { width: 100%; table-layout: fixed; border-collapse: collapse; }
+.unsynced-list th { text-align: left; font-size: 11px; font-weight: 500; color: var(--text-muted); }
+.unsynced-list th, .unsynced-list td { padding: 3px 8px 3px 0; overflow-wrap: anywhere; }
+.unsynced-list td { border-top: 1px solid var(--border); }
+.unsynced-actions { display: flex; flex-direction: column; gap: 8px; }
+.unsynced-note { font-size: 11px; color: var(--text-muted); }

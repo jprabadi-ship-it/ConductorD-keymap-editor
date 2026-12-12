@@ -68,7 +68,7 @@ const KNOWN_UNWRITABLE = new Set([
 ]);
 
 // Mirrors the keyCode special cases at the top of the 'basic' branch in
-// writeKeymapToDevice / resolveKeyBindingRpc: these never reach labelToParam.
+// encodeKeyBinding: these never reach labelToParam.
 function handledByOwnBehavior({ code, label }) {
   return code.startsWith('USB_SEL') || code.startsWith('BT_SEL') ||
     ['BT_CLR', 'BT_CLR_ALL', 'OUT_USB', 'OUT_BT', 'OUT_TOG', 'BOOTLOADER', 'AML_TOG', 'PINCH_ZOOM'].includes(code) ||
@@ -80,6 +80,7 @@ const hex = n => '0x' + (n >>> 0).toString(16);
 const server = await createServer({ root: ROOT, configFile: false, logLevel: 'error', server: { middlewareMode: true }, appType: 'custom' });
 const failures = [];
 let checked = 0;
+let checkedBindings = 0;
 try {
   const usb = await server.ssrLoadModule('/src/services/usbService.ts');
   const { KEYCODES } = await server.ssrLoadModule('/src/data/keycodes.ts');
@@ -118,6 +119,34 @@ try {
     }
   }
   usb.setKeyboardLayout('us');
+
+  // A key read from the device must encode back to the same binding: Write
+  // compares the two to find keys that differ (findUnsyncedKeys), and a
+  // mod-tap whose tap key became its hold went unnoticed up to v0.38.77.
+  const NAMES = ['Key Press', 'Mod-Tap', 'Layer-Tap', 'Momentary Layer', 'Toggle Layer', 'None', 'Transparent', 'Mouse Key Press', 'Bluetooth', 'USB Slot Select', 'Output Selection', 'Bootloader', 'Reset', 'Toggle Scroll Invert', 'Toggle AML', 'Pinch Zoom', 'lt6_j', 'mt_shift_z'];
+  const id = name => NAMES.indexOf(name) + 1;
+  for (const name of NAMES) usb.behaviorCache[id(name)] = { displayName: name };
+  const triples = [
+    ['Key Press', 0x070004], ['Key Press', 0x02070021], ['Key Press', 0x0A070020], ['Key Press', 0x0C02A0],
+    ['Mod-Tap', 0x0700E3, 0x070029], ['Mod-Tap', 0x0700E7, 0x070090], ['mt_shift_z', 0x0700E1, 0x07001D],
+    ['Layer-Tap', 2, 0x07002C], ['lt6_j', 6, 0x07000D], ['Momentary Layer', 12], ['Toggle Layer', 12],
+    ['None'], ['Transparent'], ['Mouse Key Press', 1], ['Mouse Key Press', 16],
+    ['Bluetooth', 3, 4], ['Bluetooth', 0], ['Bluetooth', 1], ['Bluetooth', 2], ['Bluetooth', 4],
+    ['USB Slot Select', 3], ['Output Selection', 0], ['Output Selection', 1], ['Output Selection', 2],
+    ['Bootloader'], ['Reset'], ['Toggle Scroll Invert'], ['Toggle AML'], ['Pinch Zoom'],
+  ];
+  const byType = usb.computeBehByType();
+  for (const layout of ['us', 'jis']) {
+    usb.setKeyboardLayout(layout);
+    for (const [name, param1 = 0, param2 = 0] of triples) {
+      const back = usb.encodeKeyBinding(usb.decodeBinding({ behaviorId: id(name), param1, param2 }), undefined, byType);
+      if (back.behaviorId !== id(name) || back.param1 !== param1 || back.param2 !== param2) {
+        failures.push(`${name} ${hex(param1)} ${hex(param2)} on ${layout}: reads back and encodes as ${JSON.stringify(back)}`);
+      }
+      checkedBindings++;
+    }
+  }
+  usb.setKeyboardLayout('us');
 } finally {
   await server.close();
 }
@@ -127,4 +156,4 @@ if (failures.length) {
   for (const f of failures) console.error('  ' + f);
   process.exit(1);
 }
-console.log(`check-keycodes: OK (${checked} picker entry/layout pairs; ${KNOWN_UNWRITABLE.size} known-unwritable entries skipped)`);
+console.log(`check-keycodes: OK (${checked} picker entry/layout pairs; ${KNOWN_UNWRITABLE.size} known-unwritable entries skipped; ${checkedBindings} binding round trips)`);

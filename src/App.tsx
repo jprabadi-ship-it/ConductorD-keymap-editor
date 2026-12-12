@@ -1,6 +1,6 @@
 import { useEffect, useState, useCallback, useRef } from 'react';
 import { useKeymapStore } from './store/useKeymapStore';
-import { ensureMacrosOnDevice, verifyMacrosOnDevice, isConnected, readKeymap, writeKeymapToDevice, saveChanges, setLayerProps, getDeviceInfo, getFirmwareInfo, requestUnlock, isUnlocked, getUnlockFailure, unlockFailureMessage, readMacrosFromDevice, adoptExistingBleConnection, onDeviceDisconnect, onDeviceReconnect, onActiveLayerChange, onKeyInputEvent, subscribeToInput, getRuntimeState, setKeyboardLayout, getBehaviorDisplayName, getCombosFromDevice, writeCombosToDevice, verifyDeviceState } from './services/usbService';
+import { ensureMacrosOnDevice, verifyMacrosOnDevice, isConnected, readKeymap, writeKeymapToDevice, saveChanges, setLayerProps, getDeviceInfo, getFirmwareInfo, requestUnlock, isUnlocked, getUnlockFailure, unlockFailureMessage, readMacrosFromDevice, adoptExistingBleConnection, onDeviceDisconnect, onDeviceReconnect, onActiveLayerChange, onKeyInputEvent, subscribeToInput, getRuntimeState, setKeyboardLayout, getBehaviorDisplayName, getCombosFromDevice, writeCombosToDevice, verifyDeviceState, findUnsyncedKeys, type UnsyncedKey } from './services/usbService';
 import { saveWriteBackup } from './services/writeBackups';
 import type { KeymapProject } from './types';
 import { isFirmwareVersionSupported, checkFirmwareUpdate, analyzeFirmwareConsistency, MIN_SUPPORTED_FW_VERSION } from './services/firmwareCompat';
@@ -20,6 +20,7 @@ import { FirmwareUpdateWizard } from './components/RightPanel/FirmwareUpdateWiza
 import { MacroList } from './components/LeftPanel/MacroList';
 import { MacroEditor } from './components/RightPanel/MacroEditor';
 import { DebugConsole } from './components/DebugConsole';
+import { UnsyncedKeysDialog, type UnsyncedChoice } from './components/UnsyncedKeysDialog';
 
 // Toasts stack up to this many at once (see the toasts state below) --
 // older ones get shoved to the back visually and eventually fall off the
@@ -51,6 +52,10 @@ function App() {
   const [usbConnected, setUsbConnected] = useState(false); // true for either transport (USB or BLE)
   const [connType, setConnType] = useState<'usb' | 'bluetooth' | null>(null);
   const [unsaved, setUnsaved] = useState(false);
+  // Pending question of a Write in progress; resolved by the dialog's buttons.
+  const [unsyncedPrompt, setUnsyncedPrompt] = useState<{
+    keys: UnsyncedKey[]; editedCount: number; resolve: (choice: UnsyncedChoice) => void;
+  } | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastIdRef = useRef(0);
   const toastTimersRef = useRef<Map<number, ReturnType<typeof setTimeout>>>(new Map());
@@ -459,7 +464,7 @@ function App() {
             for (const layer of store.layers) {
               for (const key of layer.keys) {
                 const kc = key.binding.keyCode;
-                if (!kc?.startsWith('&') || kc.length < 2) continue;
+                if (key.binding.type !== 'basic' || !kc?.startsWith('&') || kc.length < 2) continue;
                 const name = kc.substring(1);
                 referencedMacros.add(name);
                 keysByMacro.set(name, [...(keysByMacro.get(name) ?? []), `${layer.index}:${key.id}`]);
@@ -493,15 +498,51 @@ function App() {
                 }
               }
             }
-            // Auto-backup: what's on the device right now is (as far as we
-            // know) the state captured at the last Read/Write -- stash it so
-            // a bad Write can be rolled back from the File menu.
+            // Only edited keys are written, so first ask the device what it
+            // really holds: after a settings_reset, an Import or an app
+            // restart the two can differ without any key being "edited".
+            // USB only -- over BLE a full read takes tens of seconds.
+            const keysToWrite = new Set([...store.dirtyKeys, ...extraDirty]);
+            let compared = false;
+            if (connType === 'usb') {
+              showToast('書き込み処理中... (0/5 実機との比較)', 'progress', { persist: true });
+              const diff = await findUnsyncedKeys(store.layers, keysToWrite);
+              if (!diff) {
+                debugLog('WRN', 'Editor', 'Could not read the device before writing; writing the edited keys only');
+              } else {
+                compared = true;
+                // The backup below should hold what the device really has.
+                const known = lastDeviceSnapshotRef.current ?? store.exportProject();
+                lastDeviceSnapshotRef.current = {
+                  ...known,
+                  layers: known.layers.map(l => ({
+                    ...l,
+                    keys: l.keys.map(k => ({ ...k, binding: diff.deviceBindings[`${l.index}:${k.id}`] ?? k.binding })),
+                  })),
+                };
+                if (diff.keys.length > 0) {
+                  setToasts(prev => prev.filter(t => t.type !== 'progress'));
+                  const choice = await new Promise<UnsyncedChoice>(resolve =>
+                    setUnsyncedPrompt({ keys: diff.keys, editedCount: keysToWrite.size, resolve }));
+                  setUnsyncedPrompt(null);
+                  if (choice === 'cancel') {
+                    showToast('Writeを中止しました', 'local');
+                    return;
+                  }
+                  if (choice === 'all') for (const k of diff.keys) keysToWrite.add(k.rawKey);
+                  debugLog('INF', 'Editor', `Unedited keys that differ from the device: ${choice === 'all' ? 'writing them too' : 'left as they are'} (${diff.keys.length})`);
+                }
+              }
+            }
+            // Auto-backup: the state captured just above, or (BLE) at the last
+            // Read/Write -- stash it so a bad Write can be rolled back from
+            // the File menu.
             if (lastDeviceSnapshotRef.current) {
               saveWriteBackup(lastDeviceSnapshotRef.current);
               debugLog('INF', 'Editor', 'Pre-write backup saved (File > Write前バックアップ)');
             }
             showToast('書き込み処理中... (1/5 レイヤー設定)', 'progress', { persist: true });
-            debugLog('INF', 'Editor', `Writing keymap to device... (${store.dirtyKeys.size} keys modified)`);
+            debugLog('INF', 'Editor', `Writing keymap to device... (${keysToWrite.size} keys)`);
             // Write layer names + LED colors
             for (const layer of store.layers) {
               await setLayerProps(layer.index, layer.name, layer.ledColor);
@@ -509,10 +550,7 @@ function App() {
             debugLog('INF', 'Editor', `Layer names and LED colors written (${store.layers.length} layers)`);
             // Write key bindings
             showToast('書き込み処理中... (2/5 キー割り当て)', 'progress', { persist: true });
-            const keymapResult = await writeKeymapToDevice(
-              store.layers,
-              extraDirty.size > 0 ? new Set([...store.dirtyKeys, ...extraDirty]) : store.dirtyKeys,
-            );
+            const keymapResult = await writeKeymapToDevice(store.layers, keysToWrite, compared);
             // Combos persist themselves per-RPC (no separate save step, unlike
             // the keymap subsystem's saveChanges() below) -- write regardless
             // of keymap dirty-key tracking, same as layer names/colors above.
@@ -622,6 +660,15 @@ function App() {
           self={firmwareWizardInfo.self}
           peripherals={firmwareWizardInfo.peripherals}
           onClose={() => setFirmwareWizardInfo(null)}
+        />
+      )}
+
+      {unsyncedPrompt && (
+        <UnsyncedKeysDialog
+          keys={unsyncedPrompt.keys}
+          editedCount={unsyncedPrompt.editedCount}
+          layers={store.layers}
+          onChoose={unsyncedPrompt.resolve}
         />
       )}
 

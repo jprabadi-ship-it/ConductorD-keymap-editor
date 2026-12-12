@@ -765,7 +765,8 @@ export async function requestUnlock(): Promise<boolean> {
 }
 
 // Behavior cache: behaviorId -> { displayName, ... }
-const behaviorCache: Record<number, { displayName: string }> = {};
+// Exported for scripts/check-keycodes.mjs only.
+export const behaviorCache: Record<number, { displayName: string }> = {};
 
 export async function listBehaviors(): Promise<number[]> {
   try {
@@ -1068,7 +1069,7 @@ export const CUSTOM_HOLDTAP_RE = /^(mt|lt)\d*_/i;
 // that carries a BehaviorBinding -- keymap bindings, combo bindings, gesture
 // overrides) into the editor's local KeyBinding shape. Shared so combos
 // don't need their own, slightly-different copy of this classification logic.
-function decodeBinding(binding: { behaviorId: number; param1: number; param2: number }): KeyBinding {
+export function decodeBinding(binding: { behaviorId: number; param1: number; param2: number }): KeyBinding {
   const macroBehaviorIds = computeMacroBehaviorIds();
   const beh = behaviorCache[binding.behaviorId];
   const behName = beh?.displayName || '';
@@ -2627,12 +2628,12 @@ export async function ensureBehaviorsLoaded(): Promise<void> {
 }
 
 // Behavior-name -> behaviorId lookup, shared by resolveKeyBindingRpc and
-// writeKeymapToDevice's per-key conversion so both use the same matching
+// behaviorIdsByType (the keymap Write) so both use the same matching
 // rules (exact/specific matches first to avoid e.g. "toggle" colliding with
 // "toggle scroll invert").
-function computeBehByType(): Record<string, number> {
+export function computeBehByType(cache: typeof behaviorCache = behaviorCache): Record<string, number> {
   const behByType: Record<string, number> = {};
-  for (const [idStr, beh] of Object.entries(behaviorCache)) {
+  for (const [idStr, beh] of Object.entries(cache)) {
     const n = beh.displayName.toLowerCase();
     const id = Number(idStr);
     if (!behByType['mkp'] && (n === 'mouse key press' || n === 'mkp')) behByType['mkp'] = id;
@@ -2645,6 +2646,8 @@ function computeBehByType(): Record<string, number> {
     if (!behByType['trans'] && n === 'transparent') behByType['trans'] = id;
     if (!behByType['bt'] && n === 'bluetooth') behByType['bt'] = id;
     if (!behByType['boot'] && n === 'bootloader') behByType['boot'] = id;
+    if (!behByType['sys_reset'] && (n === 'reset' || n === 'sys_reset')) behByType['sys_reset'] = id;
+    if (!behByType['scrl_inv'] && (n.includes('scroll invert') || n === 'scrl_inv')) behByType['scrl_inv'] = id;
     if (!behByType['usb_sel'] && n === 'usb slot select') behByType['usb_sel'] = id;
     if (!behByType['out'] && (n === 'output selection' || n === 'out')) behByType['out'] = id;
     if (!behByType['aml_tog'] && (n === 'toggle aml' || n === 'aml_tog')) behByType['aml_tog'] = id;
@@ -2655,127 +2658,13 @@ function computeBehByType(): Record<string, number> {
 
 // Resolves a KeyBinding to {behaviorId, param1, param2} for RPCs that store
 // a standalone binding value rather than a keymap layer position (e.g.
-// gesture overrides, combo bindings). Mirrors writeKeymapToDevice's
-// per-key conversion switch, including the BT_SEL/USB_SEL/mkp/AML_TOG
-// special cases -- ComboList.tsx's OUTPUT KEY picker exposes those too now,
-// not just plain key presses.
-export async function resolveKeyBindingRpc(binding: KeyBinding): Promise<{ behaviorId: number; param1: number; param2: number } | null> {
+// gesture overrides, combo bindings). Null when it cannot be expressed:
+// callers skip the combo / show an error rather than storing &kp 0 -- those
+// RPCs don't validate params the way setLayerBinding does.
+export async function resolveKeyBindingRpc(binding: KeyBinding): Promise<WireBinding | null> {
   await ensureBehaviorsLoaded();
-  const behByType = computeBehByType();
-
-  if (binding.type === 'none') {
-    if (behByType['none'] === undefined) return null;
-    return { behaviorId: behByType['none'], param1: 0, param2: 0 };
-  }
-
-  if (binding.type === 'trans') {
-    if (behByType['trans'] === undefined) return null;
-    return { behaviorId: behByType['trans'], param1: 0, param2: 0 };
-  }
-
-  if (binding.type === 'basic') {
-    // Same special-case keyCodes as writeKeymapToDevice's per-key switch --
-    // combos/gestures didn't use to expose these in their own editors (see
-    // this function's doc comment), but ComboList.tsx's OUTPUT KEY picker
-    // now does (Mouse/Device categories, AML toggle), so this needs to
-    // resolve them the same way or they'd silently fall through to being
-    // treated as a plain (and meaningless) Key Press label below.
-    if (binding.keyCode?.startsWith('USB_SEL')) {
-      if (behByType['usb_sel'] === undefined) return null;
-      return { behaviorId: behByType['usb_sel'], param1: parseInt(binding.keyCode.replace(/^USB_SEL[_ ]/, '') || '0'), param2: 0 };
-    }
-    if (binding.keyCode?.startsWith('BT_SEL')) {
-      if (behByType['bt'] === undefined) return null;
-      return { behaviorId: behByType['bt'], param1: 3, param2: parseInt(binding.keyCode.replace(/^BT_SEL[_ ]/, '') || '0') };
-    }
-    if (binding.keyCode === 'BT_CLR') {
-      if (behByType['bt'] === undefined) return null;
-      return { behaviorId: behByType['bt'], param1: 0, param2: 0 };
-    }
-    if (binding.keyCode === 'BT_CLR_ALL') {
-      if (behByType['bt'] === undefined) return null;
-      return { behaviorId: behByType['bt'], param1: 4, param2: 0 };
-    }
-    if (binding.keyCode === 'OUT_USB' || binding.keyCode === 'OUT_BT' || binding.keyCode === 'OUT_TOG') {
-      if (behByType['out'] === undefined) return null;
-      const param1 = binding.keyCode === 'OUT_USB' ? 1 : binding.keyCode === 'OUT_BT' ? 2 : 0;
-      return { behaviorId: behByType['out'], param1, param2: 0 };
-    }
-    if (binding.keyCode === 'BOOTLOADER') {
-      if (behByType['boot'] === undefined) return null;
-      return { behaviorId: behByType['boot'], param1: 0, param2: 0 };
-    }
-    if (binding.keyCode === 'AML_TOG') {
-      if (behByType['aml_tog'] === undefined) return null;
-      return { behaviorId: behByType['aml_tog'], param1: 0, param2: 0 };
-    }
-    if (binding.keyCode === 'PINCH_ZOOM') {
-      if (behByType['pinch_zm'] === undefined) return null;
-      return { behaviorId: behByType['pinch_zm'], param1: 0, param2: 0 };
-    }
-    if (binding.keyCode?.startsWith('mkp') || binding.keyCode?.startsWith('KC_BTN') ||
-        binding.label?.startsWith('MB') || binding.label === 'Click' || binding.label === 'R Click' || binding.label === 'M Click') {
-      if (behByType['mkp'] === undefined) return null;
-      const btnMap: Record<string, number> = {
-        'KC_BTN1': 1, 'KC_BTN2': 2, 'KC_BTN3': 4, 'KC_BTN4': 8, 'KC_BTN5': 16,
-        'Click': 1, 'R Click': 2, 'M Click': 4,
-        'MB1': 1, 'MB2': 2, 'MB3': 4, 'MB4': 8, 'MB5': 16,
-      };
-      const param1 = btnMap[binding.keyCode || ''] || btnMap[binding.label || ''] || 1;
-      return { behaviorId: behByType['mkp'], param1, param2: 0 };
-    }
-
-    if (behByType['kp'] === undefined) return null;
-    let param1 = labelToParam(binding.label, binding.keyCode);
-    // No usage for this label: report it as unresolvable (callers skip the
-    // combo / show an error) rather than storing &kp 0 -- the combo and
-    // gesture RPCs don't validate params the way setLayerBinding does.
-    if (param1 === 0) return null;
-    if (binding.modifiers?.length) {
-      const modBits: Record<string, number> = {
-        lctrl: 0x01, lshift: 0x02, lalt: 0x04, lgui: 0x08,
-        rctrl: 0x10, rshift: 0x20, ralt: 0x40, rgui: 0x80,
-      };
-      let mods = (param1 >>> 24) & 0xFF;
-      for (const m of binding.modifiers) {
-        mods |= modBits[m] || 0;
-      }
-      param1 = (mods << 24) | (param1 & 0x00FFFFFF);
-    }
-    return { behaviorId: behByType['kp'], param1, param2: 0 };
-  }
-
-  if (binding.type === 'momentary') {
-    if (behByType['mo'] === undefined) return null;
-    return { behaviorId: behByType['mo'], param1: binding.layer ?? 0, param2: 0 };
-  }
-
-  if (binding.type === 'toggle') {
-    if (behByType['tog'] === undefined) return null;
-    return { behaviorId: behByType['tog'], param1: binding.layer ?? 0, param2: 0 };
-  }
-
-  if (binding.type === 'layer-tap') {
-    if (behByType['lt'] === undefined) return null;
-    const param2 = labelToParam(binding.tapLabel || binding.label, binding.tapKeyCode || '');
-    return { behaviorId: behByType['lt'], param1: binding.layer ?? 0, param2 };
-  }
-
-  if (binding.type === 'mod-tap') {
-    if (behByType['mt'] === undefined) return null;
-    const mtModUsage: Record<string, number> = {
-      lctrl: 0x700E0, lshift: 0x700E1, lalt: 0x700E2, lgui: 0x700E3,
-      rctrl: 0x700E4, rshift: 0x700E5, ralt: 0x700E6, rgui: 0x700E7,
-    };
-    const param1 = binding.modifiers?.length
-      ? (mtModUsage[binding.modifiers[0]] || 0x700E1)
-      : labelToParam(binding.label, binding.keyCode);
-    const tapKey = binding.tapLabel || binding.label;
-    const param2 = labelToParam(tapKey, binding.tapKeyCode || tapKey);
-    return { behaviorId: behByType['mt'], param1, param2 };
-  }
-
-  return null;
+  const wire = encodeKeyBinding(binding, undefined, computeBehByType());
+  return 'reason' in wire ? null : wire;
 }
 
 // Reads the device's real combos via combo.getCombos (previously never
@@ -3024,12 +2913,204 @@ export async function writeCombosToDevice(combos: import('../types').Combo[]): P
   return { ok, expected: wireCombos };
 }
 
+// --- Editor binding -> wire triple -------------------------------------
+
+export interface WireBinding { behaviorId: number; param1: number; param2: number }
+
+const MOD_BITS_BY_NAME: Record<string, number> = {
+  lctrl: 0x01, lshift: 0x02, lalt: 0x04, lgui: 0x08,
+  rctrl: 0x10, rshift: 0x20, ralt: 0x40, rgui: 0x80,
+};
+const MOD_USAGE_BY_NAME: Record<string, number> = {
+  lctrl: 0x700E0, lshift: 0x700E1, lalt: 0x700E2, lgui: 0x700E3,
+  rctrl: 0x700E4, rshift: 0x700E5, ralt: 0x700E6, rgui: 0x700E7,
+};
+
+// Behaviors seen in the device's own keymap win over a plain scan of the
+// behavior list; the scan then fills in types the keymap never uses.
+function behaviorIdsByType(): Record<string, number> {
+  const inUse: typeof behaviorCache = {};
+  for (const raw of Object.values(rawBindings)) {
+    const beh = behaviorCache[raw.behaviorId];
+    if (beh) inUse[raw.behaviorId] = beh;
+  }
+  return { ...computeBehByType(), ...computeBehByType(inUse) };
+}
+
+// The modifier a mod-tap sends while held. The picker stores it in
+// `modifiers`; a key read from the device has none and carries it as the
+// keyCode ("L GUI"), with `label` being the *tap* key.
+function modTapHoldUsage(binding: KeyBinding): number | null {
+  if (binding.modifiers?.length) return MOD_USAGE_BY_NAME[binding.modifiers[0]] ?? null;
+  const usage = labelToParam(binding.keyCode, '');
+  return usage >= 0x700E0 && usage <= 0x700E7 ? usage : null;
+}
+
+// Converts one key of the editor's keymap to what setLayerBinding takes, or
+// says why it cannot. `raw` is the device's current binding for that key,
+// passed through for binding types the editor does not model.
+export function encodeKeyBinding(
+  binding: KeyBinding,
+  raw: WireBinding | undefined,
+  behByType: Record<string, number>,
+): WireBinding | { reason: string } {
+  const make = (type: string, param1 = 0, param2 = 0): WireBinding | { reason: string } =>
+    behByType[type] === undefined
+      ? { reason: `the firmware has no "${type}" behavior` }
+      : { behaviorId: behByType[type], param1, param2 };
+  // Preserve a custom hold-tap (lt6_j, ...) instead of downgrading to the
+  // generic built-in &lt/&mt, whatever the reason the key is written.
+  const customHoldTap = binding.behaviorId !== undefined &&
+    CUSTOM_HOLDTAP_RE.test(behaviorCache[binding.behaviorId]?.displayName ?? '')
+    ? binding.behaviorId : undefined;
+
+  switch (binding.type) {
+    case 'basic': {
+      const code = binding.keyCode ?? '';
+      if (code.startsWith('&') && code.length > 1) {
+        const macroName = code.substring(1);
+        // Editor macro name -> slot first, then the firmware's own name.
+        const id = macroNameToDeviceId[macroName] ??
+          Number(Object.entries(behaviorCache).find(([, b]) => b.displayName === macroName)?.[0] ?? NaN);
+        return Number.isNaN(id)
+          ? { reason: `macro "${macroName}" is not on the device` }
+          : { behaviorId: id, param1: 0, param2: 0 };
+      }
+      if (code.startsWith('USB_SEL')) return make('usb_sel', parseInt(code.replace(/^USB_SEL[_ ]/, '') || '0'));
+      if (code.startsWith('BT_SEL')) return make('bt', 3, parseInt(code.replace(/^BT_SEL[_ ]/, '') || '0'));
+      if (code === 'BT_CLR') return make('bt', 0);
+      if (code === 'BT_CLR_ALL') return make('bt', 4);
+      if (code === 'BT_NXT') return make('bt', 1);
+      if (code === 'BT_PRV') return make('bt', 2);
+      // dt-bindings/zmk/outputs.h: OUT_TOG=0, OUT_USB=1, OUT_BLE=2.
+      if (code === 'OUT_USB') return make('out', 1);
+      if (code === 'OUT_BT') return make('out', 2);
+      if (code === 'OUT_TOG') return make('out', 0);
+      if (code === 'BOOTLOADER') return make('boot');
+      if (code === 'RESET') return make('sys_reset');
+      if (code === 'SCRL_INV') return make('scrl_inv');
+      if (code === 'AML_TOG') return make('aml_tog');
+      if (code === 'PINCH_ZOOM') return make('pinch_zm');
+      if (code.startsWith('mkp') || code.startsWith('KC_BTN') ||
+          binding.label?.startsWith('MB') || binding.label === 'Click' || binding.label === 'R Click' || binding.label === 'M Click') {
+        const btnMap: Record<string, number> = {
+          'KC_BTN1': 1, 'KC_BTN2': 2, 'KC_BTN3': 4, 'KC_BTN4': 8, 'KC_BTN5': 16,
+          'Click': 1, 'R Click': 2, 'M Click': 4,
+          'MB1': 1, 'MB2': 2, 'MB3': 4, 'MB4': 8, 'MB5': 16,
+        };
+        return make('mkp', btnMap[code] || btnMap[binding.label || ''] || 1);
+      }
+      let param1 = labelToParam(binding.label, code);
+      if (param1 === 0) return { reason: 'no HID usage for this key' };
+      let mods = (param1 >>> 24) & 0xFF;
+      for (const m of binding.modifiers ?? []) mods |= MOD_BITS_BY_NAME[m] || 0;
+      param1 = ((mods << 24) | (param1 & 0x00FFFFFF)) >>> 0;
+      return make('kp', param1);
+    }
+    case 'momentary': return make('mo', binding.layer ?? 0);
+    case 'toggle': return make('tog', binding.layer ?? 0);
+    case 'none': return make('none');
+    case 'trans': return make('trans');
+    case 'layer-tap': {
+      const tap = labelToParam(binding.tapLabel || binding.label, binding.tapKeyCode || '') >>> 0;
+      if (tap === 0) return { reason: 'no HID usage for the tap key' };
+      return customHoldTap !== undefined
+        ? { behaviorId: customHoldTap, param1: binding.layer ?? 0, param2: tap }
+        : make('lt', binding.layer ?? 0, tap);
+    }
+    case 'mod-tap': {
+      const hold = modTapHoldUsage(binding);
+      if (hold === null) return { reason: 'no modifier chosen for the hold' };
+      const tapKey = binding.tapLabel || binding.label;
+      const tap = labelToParam(tapKey, binding.tapKeyCode || tapKey) >>> 0;
+      if (tap === 0) return { reason: 'no HID usage for the tap key' };
+      return customHoldTap !== undefined
+        ? { behaviorId: customHoldTap, param1: hold, param2: tap }
+        : make('mt', hold, tap);
+    }
+    default:
+      return raw ?? { reason: `"${binding.type}" keys are not supported` };
+  }
+}
+
+export interface UnsyncedKey {
+  rawKey: string; // "layerIndex:positionId", the dirty-set key format
+  layerIndex: number;
+  posId: string;
+  editor: KeyBinding;
+  device: KeyBinding;
+}
+
+// Re-reads the device and lists the keys whose binding differs from the
+// editor's although they were not edited here (`dirtyKeys`). A Write only
+// sends edited keys and that set lives in memory, so anything that resets
+// the device behind the editor's back -- settings_reset, another computer,
+// an app restart with unwritten edits -- or replaces the editor's keymap
+// (Import, restoring a backup) used to leave the two silently different,
+// with the editor showing keys the device does not have.
+// Returns null when the device could not be read.
+export async function findUnsyncedKeys(layers: Layer[], dirtyKeys: Set<string>): Promise<{
+  keys: UnsyncedKey[];
+  deviceBindings: Record<string, KeyBinding>;
+} | null> {
+  const read = await readKeymap();
+  if (!read?.layers) return null;
+  const deviceBindings: Record<string, KeyBinding> = {};
+  for (const dl of read.layers) {
+    for (const [posId, b] of Object.entries(dl.bindings)) deviceBindings[`${dl.id}:${posId}`] = b as KeyBinding;
+  }
+
+  const behByType = behaviorIdsByType();
+  const keys: UnsyncedKey[] = [];
+  layers.forEach((layer, arrayIdx) => {
+    for (const key of layer.keys) {
+      const rawKey = `${layer.index}:${key.id}`;
+      if (dirtyKeys.has(rawKey) || dirtyKeys.has(`${arrayIdx}:${key.id}`)) continue;
+      const raw = rawBindings[rawKey];
+      const device = deviceBindings[rawKey];
+      if (!raw || !device) continue; // a layer this device does not have
+      if (isSameBinding(key.binding, device)) continue;
+      const wire = encodeKeyBinding(key.binding, raw, behByType);
+      if ('reason' in wire) {
+        debugLog('WRN', 'USB', `  Compare ${key.id}@L${layer.index}: "${key.binding.label}" (${key.binding.keyCode}) skipped: ${wire.reason}`);
+        continue;
+      }
+      if (wire.param1 === raw.param1 && wire.param2 === raw.param2) {
+        if (wire.behaviorId === raw.behaviorId) continue;
+        // Same hold and tap, only a different hold-tap flavor. Behavior ids
+        // are handed out by the device and may be renumbered after a reset,
+        // so the editor's stored id is no proof of which one was meant.
+        if (key.binding.type === device.type && (device.type === 'layer-tap' || device.type === 'mod-tap')) {
+          debugLog('WRN', 'USB', `  Compare ${key.id}@L${layer.index}: hold-tap behavior differs (editor=${wire.behaviorId}, device=${raw.behaviorId}), left as it is`);
+          continue;
+        }
+      }
+      keys.push({ rawKey, layerIndex: layer.index, posId: key.id, editor: key.binding, device });
+    }
+  });
+  debugLog(keys.length ? 'WRN' : 'INF', 'USB', `Compare with device: ${keys.length} unedited key(s) differ${keys.length ? ` (${keys.map(k => k.rawKey).join(', ')})` : ''}`);
+  return { keys, deviceBindings };
+}
+
+// Same binding as a Read would show it, for keys whose decoded form cannot
+// be turned back into a param (reset, scroll invert, ...).
+function isSameBinding(a: KeyBinding, b: KeyBinding): boolean {
+  if (a.type !== b.type) return false;
+  if (a.type === 'none' || a.type === 'trans') return true;
+  const mods = (k: KeyBinding) => [...(k.modifiers ?? [])].sort().join(',');
+  return a.keyCode === b.keyCode && a.label === b.label && a.layer === b.layer &&
+    (a.tapLabel ?? '') === (b.tapLabel ?? '') && mods(a) === mods(b) &&
+    (a.behaviorId === undefined || a.behaviorId === b.behaviorId);
+}
+
 // Returns the raw triples actually sent per position key ("layer:posId"),
 // so the caller can verify they landed on the device (verifyDeviceState).
 // `failedKeys` lists the "layerIndex:positionId" of every dirty key that did
 // not land (rejected by the device, or not encodable) -- `ok` is false
 // whenever it is non-empty, even if other keys were written.
-export async function writeKeymapToDevice(layers: Layer[], dirtyKeys?: Set<string>): Promise<{ ok: boolean; written: Record<string, { behaviorId: number; param1: number; param2: number }>; failedKeys: string[] }> {
+// `exact`: write `dirtyKeys` and nothing else. Set when the caller has already
+// compared against the device (findUnsyncedKeys) and the user chose what goes.
+export async function writeKeymapToDevice(layers: Layer[], dirtyKeys?: Set<string>, exact = false): Promise<{ ok: boolean; written: Record<string, WireBinding>; failedKeys: string[] }> {
   // NOTE: check the shared connection state, not `writer` -- that's the USB
   // serial handle only, and a BLE connection (web or native bridge) leaves
   // it null. Checking `writer` here silently skipped every key-binding
@@ -3045,42 +3126,7 @@ export async function writeKeymapToDevice(layers: Layer[], dirtyKeys?: Set<strin
     for (const bid of ids) await getBehaviorDetails(bid);
   }
 
-  // Build behavior ID map from raw bindings + behavior cache
-  const behByType: Record<string, number> = {};
-  const matchBeh = (name: string, id: number) => {
-    const n = name.toLowerCase();
-    // Exact or specific matches first to avoid collisions
-    if (!behByType['mkp'] && (n === 'mouse key press' || n === 'mkp')) behByType['mkp'] = id;
-    if (!behByType['kp'] && n === 'key press') behByType['kp'] = id;
-    if (!behByType['mo'] && (n === 'momentary layer' || n.includes('momentary'))) behByType['mo'] = id;
-    if (!behByType['lt'] && (n === 'layer-tap' || n === 'lt')) behByType['lt'] = id;
-    if (!behByType['mt'] && (n === 'mod-tap' || n === 'mt')) behByType['mt'] = id;
-    if (!behByType['tog'] && (n === 'toggle layer' || n.includes('toggle layer'))) behByType['tog'] = id;
-    if (!behByType['none'] && n === 'none') behByType['none'] = id;
-    if (!behByType['trans'] && n === 'transparent') behByType['trans'] = id;
-    if (!behByType['bt'] && n === 'bluetooth') behByType['bt'] = id;
-    if (!behByType['boot'] && n === 'bootloader') behByType['boot'] = id;
-    if (!behByType['usb_sel'] && n === 'usb slot select') behByType['usb_sel'] = id;
-    if (!behByType['out'] && (n === 'output selection' || n === 'out')) behByType['out'] = id;
-    if (!behByType['aml_tog'] && (n === 'toggle aml' || n === 'aml_tog')) behByType['aml_tog'] = id;
-    if (!behByType['pinch_zm'] && (n === 'pinch zoom' || n === 'pinch_zm')) behByType['pinch_zm'] = id;
-  };
-  // From raw bindings first (most reliable)
-  for (const [, raw] of Object.entries(rawBindings)) {
-    const beh = behaviorCache[raw.behaviorId];
-    if (beh) matchBeh(beh.displayName, raw.behaviorId);
-  }
-  // Always fill in any behavior types not resolved from rawBindings by
-  // scanning the full cache -- rawBindings only reflects behaviors actually
-  // used somewhere in the currently-loaded keymap, so a type genuinely
-  // present on the device but unused so far (e.g. &bt/&bootloader/&out on a
-  // keymap that never happened to bind one) would otherwise never resolve
-  // when the user newly assigns it, silently falling back to behaviorId 0.
-  // matchBeh()'s own `!behByType[x]` guards make this a pure fill-in pass,
-  // never overwriting a value already found via rawBindings.
-  for (const [idStr, beh] of Object.entries(behaviorCache)) {
-    matchBeh(beh.displayName, Number(idStr));
-  }
+  const behByType = behaviorIdsByType();
   // Log all behaviors for debugging
   const allBehaviors = Object.entries(behaviorCache).map(([id, b]) => `${id}:${b.displayName}`);
   debugLog('INF', 'USB', `All behaviors: ${allBehaviors.join(', ')}`);
@@ -3113,7 +3159,7 @@ export async function writeKeymapToDevice(layers: Layer[], dirtyKeys?: Set<strin
       // Only for a key that is still a macro key: switching its Type (to
       // None, Trans, ...) keeps the old `&name` in keyCode, and such a key
       // would otherwise be rewritten on every Write.
-      if (!isDirty && key.binding.type === 'basic' && key.binding.keyCode?.startsWith('&') && key.binding.keyCode.length > 1) {
+      if (!isDirty && !exact && key.binding.type === 'basic' && key.binding.keyCode?.startsWith('&') && key.binding.keyCode.length > 1) {
         const expected = macroNameToDeviceId[key.binding.keyCode.substring(1)];
         if (expected !== undefined && raw?.behaviorId !== expected) {
           debugLog('INF', 'USB', `  ${posId}@L${layer.index}: device binding (beh=${raw?.behaviorId ?? '?'}) does not reference macro slot ${expected} -- rewriting`);
@@ -3127,141 +3173,16 @@ export async function writeKeymapToDevice(layers: Layer[], dirtyKeys?: Set<strin
         continue;
       }
 
-      const binding = key.binding;
-      let behaviorId = 0;
-      let param1 = 0;
-      let param2 = 0;
-
-      switch (binding.type) {
-        case 'basic':
-          if (binding.keyCode?.startsWith('&') && binding.keyCode.length > 1) {
-            const macroName = binding.keyCode.substring(1);
-            // Check editor macro name → deviceId mapping first
-            if (macroNameToDeviceId[macroName] !== undefined) {
-              behaviorId = macroNameToDeviceId[macroName];
-              debugLog('INF', 'USB', `  Macro: &${macroName} → beh=${behaviorId} (via deviceId)`);
-            } else {
-              // Fallback: look up by firmware display name
-              const macroEntry = Object.entries(behaviorCache).find(([, b]) => b.displayName === macroName);
-              if (macroEntry) {
-                behaviorId = Number(macroEntry[0]);
-                debugLog('INF', 'USB', `  Macro: &${macroName} → beh=${behaviorId}`);
-              } else {
-                debugLog('ERR', 'USB', `  Macro "&${macroName}" not found in firmware behaviors. Available: ${Object.values(behaviorCache).map(b => b.displayName).filter(n => !['Key Press','None','Transparent','Bluetooth','Bootloader','Momentary Layer','Layer-Tap','Mod-Tap','Toggle Layer','Mouse Key Press'].includes(n)).join(', ')}`);
-              }
-            }
-          } else if (binding.keyCode?.startsWith('USB_SEL')) {
-            behaviorId = behByType["usb_sel"] ?? 0;
-            param1 = parseInt(binding.keyCode.replace(/^USB_SEL[_ ]/, '') || '0');
-          } else if (binding.keyCode?.startsWith('BT_SEL')) {
-            behaviorId = behByType["bt"] ?? 0;
-            param1 = 3;
-            param2 = parseInt(binding.keyCode.replace(/^BT_SEL[_ ]/, '') || '0');
-          } else if (binding.keyCode === 'BT_CLR') {
-            behaviorId = behByType["bt"] ?? 0; param1 = 0;
-          } else if (binding.keyCode === 'BT_CLR_ALL') {
-            behaviorId = behByType["bt"] ?? 0; param1 = 4;
-          } else if (binding.keyCode === 'OUT_USB') {
-            // dt-bindings/zmk/outputs.h: OUT_TOG=0, OUT_USB=1, OUT_BLE=2.
-            behaviorId = behByType["out"] ?? 0; param1 = 1;
-          } else if (binding.keyCode === 'OUT_BT') {
-            behaviorId = behByType["out"] ?? 0; param1 = 2;
-          } else if (binding.keyCode === 'OUT_TOG') {
-            behaviorId = behByType["out"] ?? 0; param1 = 0;
-          } else if (binding.keyCode === 'BOOTLOADER') {
-            behaviorId = behByType["boot"] ?? 0;
-          } else if (binding.keyCode === 'AML_TOG') {
-            behaviorId = behByType["aml_tog"] ?? 0;
-          } else if (binding.keyCode === 'PINCH_ZOOM') {
-            behaviorId = behByType["pinch_zm"] ?? 0;
-          } else if (binding.keyCode?.startsWith('mkp') || binding.keyCode?.startsWith('KC_BTN') ||
-                     binding.label?.startsWith('MB') || binding.label === 'Click' || binding.label === 'R Click' || binding.label === 'M Click') {
-            behaviorId = behByType["mkp"] ?? 0;
-            const btnMap: Record<string, number> = {
-              'KC_BTN1': 1, 'KC_BTN2': 2, 'KC_BTN3': 4, 'KC_BTN4': 8, 'KC_BTN5': 16,
-              'Click': 1, 'R Click': 2, 'M Click': 4,
-              'MB1': 1, 'MB2': 2, 'MB3': 4, 'MB4': 8, 'MB5': 16,
-            };
-            param1 = btnMap[binding.keyCode || ''] || btnMap[binding.label || ''] || 1;
-          } else {
-            behaviorId = behByType["kp"] ?? 0;
-            param1 = labelToParam(binding.label, binding.keyCode);
-            if (param1 === 0) {
-              // Not a key press the editor knows how to encode (e.g. a picker
-              // entry that needs a behavior this path doesn't handle). The
-              // firmware would reject &kp 0 anyway; fail it here with a
-              // reason instead of a bare INVALID_PARAMETERS.
-              debugLog('ERR', 'USB', `  ${posId}@L${layer.index}: "${binding.label}" (${binding.keyCode}) cannot be written as a key press -- no HID usage for it. Key left unchanged on the device`);
-              failed++;
-              failedKeys.push(rawKey);
-              continue;
-            }
-            if (binding.modifiers?.length) {
-              const modBits: Record<string, number> = {
-                lctrl: 0x01, lshift: 0x02, lalt: 0x04, lgui: 0x08,
-                rctrl: 0x10, rshift: 0x20, ralt: 0x40, rgui: 0x80,
-              };
-              let mods = (param1 >>> 24) & 0xFF;
-              for (const m of binding.modifiers) {
-                mods |= modBits[m] || 0;
-              }
-              param1 = (mods << 24) | (param1 & 0x00FFFFFF);
-            }
-          }
-          break;
-        case 'momentary':
-          behaviorId = behByType["mo"] ?? 0;
-          param1 = binding.layer ?? 0;
-          break;
-        case 'layer-tap': {
-          // Preserve a custom hold-tap (lt6_j, ...) instead of always
-          // downgrading to the generic built-in &lt -- this is the actual
-          // fix for the J/Z-gets-silently-overwritten bug: without this
-          // check, writing this key for ANY reason (direct edit, a layer
-          // copy that includes its position, ...) always emitted the
-          // generic ID, discarding whatever custom behavior was there.
-          const customLt = binding.behaviorId !== undefined &&
-            behaviorCache[binding.behaviorId] &&
-            CUSTOM_HOLDTAP_RE.test(behaviorCache[binding.behaviorId].displayName)
-            ? binding.behaviorId : undefined;
-          behaviorId = customLt ?? behByType["lt"] ?? 0;
-          param1 = binding.layer ?? 0;
-          param2 = labelToParam(binding.tapLabel || binding.label, binding.tapKeyCode || '');
-          break;
-        }
-        case 'mod-tap': {
-          const customMt = binding.behaviorId !== undefined &&
-            behaviorCache[binding.behaviorId] &&
-            CUSTOM_HOLDTAP_RE.test(behaviorCache[binding.behaviorId].displayName)
-            ? binding.behaviorId : undefined;
-          behaviorId = customMt ?? behByType["mt"] ?? 0;
-          const mtModUsage: Record<string, number> = {
-            lctrl: 0x700E0, lshift: 0x700E1, lalt: 0x700E2, lgui: 0x700E3,
-            rctrl: 0x700E4, rshift: 0x700E5, ralt: 0x700E6, rgui: 0x700E7,
-          };
-          if (binding.modifiers?.length) {
-            param1 = mtModUsage[binding.modifiers[0]] || 0x700E1;
-          } else {
-            param1 = labelToParam(binding.label, binding.keyCode);
-          }
-          const tapKey = binding.tapLabel || binding.label;
-          param2 = labelToParam(tapKey, binding.tapKeyCode || tapKey);
-          break;
-        }
-        case 'toggle':
-          behaviorId = behByType["tog"] ?? 0;
-          param1 = binding.layer ?? 0;
-          break;
-        case 'none':
-          behaviorId = behByType["none"] ?? 0;
-          break;
-        case 'trans':
-          behaviorId = behByType["trans"] ?? 0;
-          break;
-        default:
-          if (raw) { behaviorId = raw.behaviorId; param1 = raw.param1; param2 = raw.param2; }
-          break;
+      const wire = encodeKeyBinding(key.binding, raw, behByType);
+      if ('reason' in wire) {
+        // The firmware would reject it anyway; fail it here with a reason
+        // instead of a bare INVALID_PARAMETERS.
+        debugLog('ERR', 'USB', `  ${posId}@L${layer.index}: "${key.binding.label}" (${key.binding.keyCode}) cannot be written: ${wire.reason}. Key left unchanged on the device`);
+        failed++;
+        failedKeys.push(rawKey);
+        continue;
       }
+      const { behaviorId, param1, param2 } = wire;
 
       debugLog('INF', 'USB', `  Write ${posId}@L${layer.index}: beh=${behaviorId} p1=0x${param1.toString(16)} p2=0x${param2.toString(16)}`);
 
