@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { KeymapStore } from '../../store/useKeymapStore';
 import { MacroAction } from '../../types';
-import { writeMacroToDevice, isConnected, claimFreeMacroSlot, releaseMacroSlot, getFreeMacroSlots, saveChanges, registerMacroDeviceId, setMacro, computeMacroWireStepCount, MAX_MACRO_WIRE_STEPS } from '../../services/usbService';
+import { writeMacroToDevice, isConnected, claimFreeMacroSlot, releaseMacroSlot, getFreeMacroSlots, saveChanges, registerMacroDeviceId, macroSlotRef, findMacroSlot, deleteMacroFromDevice, computeMacroWireStepCount, MAX_MACRO_WIRE_STEPS } from '../../services/usbService';
 
 interface Props {
   store: KeymapStore;
@@ -312,17 +312,16 @@ export function MacroEditor({ store }: Props) {
             className="btn"
             style={{ width: '100%', fontSize: 12, border: '1px solid var(--accent)', color: 'var(--accent)', padding: '6px' }}
             onClick={async () => {
-              const freshlyClaimed = macro.deviceId === undefined;
-              let targetId: number;
-              if (freshlyClaimed) {
-                const slot = claimFreeMacroSlot();
-                if (slot === null) {
-                  alert('No free macro slots on device.');
-                  return;
-                }
-                targetId = slot;
-              } else {
-                targetId = macro.deviceId as number;
+              const current = await findMacroSlot(macro, store.macros);
+              if (current === 'unknown') {
+                alert('実機のマクロ一覧を読み込めないため、書き込みを中止しました。接続を確かめて、もう一度お試しください。');
+                return;
+              }
+              const freshlyClaimed = current === null;
+              const targetId = current ?? await claimFreeMacroSlot();
+              if (targetId === null) {
+                alert('No free macro slots on device.');
+                return;
               }
               const wireSteps = computeMacroWireStepCount(macro);
               if (wireSteps > MAX_MACRO_WIRE_STEPS) {
@@ -337,7 +336,7 @@ export function MacroEditor({ store }: Props) {
                 // still left Studio believing the macro exists in that
                 // slot (registered in macroNameToDeviceId, deviceId set),
                 // when the device itself has nothing there.
-                if (freshlyClaimed) store.updateMacro(idx, { deviceId: targetId });
+                store.updateMacro(idx, macroSlotRef(targetId));
                 registerMacroDeviceId(macro.name, targetId);
                 const saved = await saveChanges();
                 if (saved) {
@@ -506,9 +505,9 @@ export function MacroEditor({ store }: Props) {
           style={{ width: '100%', color: 'var(--danger)', fontSize: 12, border: '1px solid var(--danger)', padding: '6px' }}
           onClick={async () => {
             if (!confirm(`Delete macro "${macro.name}"?`)) return;
-            if (macro.deviceId !== undefined && isConnected()) {
-              await setMacro(macro.deviceId, '', []);
-              await saveChanges();
+            if (macro.deviceId !== undefined && isConnected() && !(await deleteMacroFromDevice(macro, store.macros))) {
+              alert(`実機からマクロ「${macro.name}」を削除できませんでした。Studio にも残してあります。接続を確かめて、もう一度お試しください。`);
+              return;
             }
             store.removeMacro(idx);
           }}

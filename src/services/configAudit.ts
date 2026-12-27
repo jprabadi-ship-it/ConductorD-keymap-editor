@@ -3,11 +3,14 @@
 // hold-tap on J/Z being replaced by a generic behavior in NVS, combos that
 // can never fire, references to layers that don't exist. Pure analysis over
 // data the editor already holds after a Read; no RPCs of its own except
-// resolveKeyBindingRpc (cache-only once behaviors are loaded).
+// loading the behavior and macro tables when this connection has not yet.
 import type { KeymapProject } from '../types';
 import {
   getRawBindingsSnapshot,
   getBehaviorCacheEntries,
+  ensureBehaviorsLoaded,
+  isConnected,
+  isMacroBinding,
   resolveKeyBindingRpc,
   CUSTOM_HOLDTAP_RE,
 } from './usbService';
@@ -30,6 +33,15 @@ function comboPositionsKey(positions: string[]): string {
 export async function runConfigAudit(project: KeymapProject): Promise<AuditFinding[]> {
   const findings: AuditFinding[] = [];
   const layerCount = project.layers.length;
+  // First, so everything below is judged by the connected device's ids.
+  const behaviorsKnown = await ensureBehaviorsLoaded();
+  if (!behaviorsKnown && isConnected()) {
+    findings.push({
+      severity: 'error',
+      category: 'behavior参照',
+      message: '実機のbehavior一覧を読み込めないため、キーとコンボの出力を確認できません。このままWriteしても、キーとコンボは書き込まれません。接続し直してからもう一度お試しください',
+    });
+  }
   const raw = getRawBindingsSnapshot();
   const behaviors = getBehaviorCacheEntries();
   const behaviorIds = new Set(behaviors.map(b => b.id));
@@ -152,13 +164,16 @@ export async function runConfigAudit(project: KeymapProject): Promise<AuditFindi
     // Resolver check only makes sense with the device's behavior table
     // loaded -- with an empty cache (disconnected re-run) every combo would
     // false-positive as unresolvable.
-    if (behaviors.length > 0) {
+    if (behaviorsKnown) {
       const resolved = await resolveKeyBindingRpc(combo.binding);
-      if (!resolved) {
+      // A macro the editor still has is written to the device by the Write.
+      const writtenFirst = isMacroBinding(combo.binding) &&
+        project.macros.some(m => m.name === combo.binding.keyCode.substring(1));
+      if (!resolved && !writtenFirst) {
         findings.push({
           severity: 'error',
           category: 'コンボ',
-          message: `コンボ「${combo.name}」の出力（${combo.binding.type}/${combo.binding.keyCode}）を実機のbehaviorに変換できません。このままWriteするとスキップされます`,
+          message: `コンボ「${combo.name}」の出力（${combo.binding.type}/${combo.binding.keyCode}）を実機のbehaviorに変換できません。このままWriteすると、このコンボは書き込まれず、実機のコンボの削除も行いません`,
         });
       }
     }

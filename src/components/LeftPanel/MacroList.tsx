@@ -1,5 +1,5 @@
 import { KeymapStore } from '../../store/useKeymapStore';
-import { isConnected, setMacro, saveChanges, releaseMacroSlot } from '../../services/usbService';
+import { isConnected, deleteMacroFromDevice } from '../../services/usbService';
 
 interface Props {
   store: KeymapStore;
@@ -41,10 +41,9 @@ export function MacroList({ store }: Props) {
             style={{ fontSize: 10, padding: '2px 4px', color: 'var(--danger)' }}
             onClick={async (e) => {
               e.stopPropagation();
-              if (macro.deviceId !== undefined && isConnected()) {
-                await setMacro(macro.deviceId, '', []);
-                await saveChanges();
-                releaseMacroSlot(macro.deviceId);
+              if (macro.deviceId !== undefined && isConnected() && !(await deleteMacroFromDevice(macro, store.macros))) {
+                alert(`実機からマクロ「${macro.name}」を削除できませんでした。Studio にも残してあります。接続を確かめて、もう一度お試しください。`);
+                return;
               }
               store.removeMacro(i);
             }}

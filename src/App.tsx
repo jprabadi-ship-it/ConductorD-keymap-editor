@@ -1,6 +1,6 @@
 import { useEffect, useState, useCallback, useRef } from 'react';
 import { useKeymapStore } from './store/useKeymapStore';
-import { ensureMacrosOnDevice, verifyMacrosOnDevice, isConnected, readKeymap, writeKeymapToDevice, saveChanges, setLayerProps, getDeviceInfo, getFirmwareInfo, requestUnlock, isUnlocked, getUnlockFailure, unlockFailureMessage, readMacrosFromDevice, adoptExistingBleConnection, onDeviceDisconnect, onDeviceReconnect, onActiveLayerChange, onKeyInputEvent, subscribeToInput, getRuntimeState, setKeyboardLayout, getBehaviorDisplayName, getCombosFromDevice, writeCombosToDevice, verifyDeviceState, findUnsyncedKeys, type UnsyncedKey } from './services/usbService';
+import { ensureMacrosOnDevice, verifyMacrosOnDevice, isConnected, readKeymap, writeKeymapToDevice, saveChanges, setLayerProps, getDeviceInfo, getFirmwareInfo, requestUnlock, isUnlocked, getUnlockFailure, unlockFailureMessage, readMacrosFromDevice, adoptExistingBleConnection, onDeviceDisconnect, onDeviceReconnect, onActiveLayerChange, onKeyInputEvent, subscribeToInput, getRuntimeState, setKeyboardLayout, getBehaviorDisplayName, getCombosFromDevice, writeCombosToDevice, verifyDeviceState, isMacroBinding, macroSlotRef, findUnsyncedKeys, type UnsyncedKey } from './services/usbService';
 import { saveWriteBackup } from './services/writeBackups';
 import type { KeymapProject } from './types';
 import { isFirmwareVersionSupported, checkFirmwareUpdate, analyzeFirmwareConsistency, MIN_SUPPORTED_FW_VERSION } from './services/firmwareCompat';
@@ -258,7 +258,7 @@ function App() {
         const onDevice = new Set(deviceMacros.map(m => m.name));
         const editorOnly = project.macros
           .filter(m => !onDevice.has(m.name))
-          .map(m => ({ ...m, deviceId: undefined }));
+          .map(m => ({ ...m, deviceId: undefined, deviceSlot: undefined }));
         project.macros = [...deviceMacros, ...editorOnly];
         if (editorOnly.length > 0) {
           debugLog('WRN', 'Editor', `Macros kept from the editor but absent on the device: ${editorOnly.map(m => m.name).join(', ')} -- they will be written on the next Write of a key that uses them`);
@@ -470,6 +470,10 @@ function App() {
                 keysByMacro.set(name, [...(keysByMacro.get(name) ?? []), `${layer.index}:${key.id}`]);
               }
             }
+            // A macro may be used by nothing but a combo.
+            for (const combo of store.combos) {
+              if (isMacroBinding(combo.binding)) referencedMacros.add(combo.binding.keyCode.substring(1));
+            }
             const extraDirty = new Set<string>();
             const macroSlotsToVerify: Record<string, number> = {};
             if (referencedMacros.size > 0) {
@@ -477,7 +481,7 @@ function App() {
               const ensured = await ensureMacrosOnDevice(store.macros, referencedMacros);
               for (const [name, deviceId] of Object.entries(ensured.assigned)) {
                 const idx = store.macros.findIndex(m => m.name === name);
-                if (idx >= 0) store.updateMacro(idx, { deviceId });
+                if (idx >= 0) store.updateMacro(idx, macroSlotRef(deviceId));
                 macroSlotsToVerify[name] = deviceId;
                 // A macro that just got (re)written has a slot id the device
                 // bindings do not know yet: rewrite every key that uses it.
@@ -593,7 +597,7 @@ function App() {
                 showToast(`書き戻し検証で不一致${verify.mismatches.length}件（>_コンソール参照。File>バックアップから復元できます）`, 'error');
                 return;
               }
-              debugLog('INF', 'Verify', `Read-back verification passed (${Object.keys(keymapResult.written).length} keys, ${comboResult.expected.length} combos)`);
+              debugLog('INF', 'Verify', `Read-back verification passed (${Object.keys(keymapResult.written).length} keys, ${comboResult.expected?.length ?? 0} combos)`);
             }
             // Some keys landed and were saved, others did not. Reporting this
             // as a success left the editor showing keys the device never
@@ -609,6 +613,14 @@ function App() {
               return;
             }
             store.clearDirtyKeys();
+            if (!comboResult.ok) {
+              const names = comboResult.skipped;
+              debugLog('ERR', 'Editor', `Write incomplete: the keys are saved, but ${names.length ? `combo(s) not converted: ${names.join(', ')}. No combo was removed from the device` : 'some combos failed'} -- see the errors above`);
+              showToast(names.length > 0
+                ? `コンボ「${names.slice(0, 3).join('」「')}」${names.length > 3 ? 'ほか' : ''}を実機用に変換できず、書き込めませんでした。実機のコンボは削除していません（>_コンソール参照）。ほかの変更は書き込み済みです`
+                : '一部のコンボを書き込めませんでした（>_コンソール参照）。ほかの変更は書き込み済みです', 'error');
+              return;
+            }
             setUnsaved(false);
             setWroteToDevice(true);
             lastDeviceSnapshotRef.current = store.exportProject();

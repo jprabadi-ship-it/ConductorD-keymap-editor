@@ -16,6 +16,10 @@ export interface KeyBinding {
   // without it, the write path can't tell "this key already uses a custom
   // behavior" from "this is a fresh generic layer-tap".
   behaviorId?: number;
+  // That behavior's name on the device. The device can renumber its ids (reset,
+  // firmware update), so this is what identifies it; the id alone is only used
+  // for keys saved before v0.38.81, which have no name.
+  behaviorName?: string;
 }
 
 // A hex color ("#rrggbb"). The firmware LED is PWM-driven (full 24-bit RGB),
@@ -89,6 +93,9 @@ export interface Macro {
   tapMs: number;
   bindings: MacroStep[];
   deviceId?: number;
+  // Firmware name of that slot ("m_dyn_3"). deviceId is only the number the
+  // slot had when it was read; the device can renumber them.
+  deviceSlot?: string;
 }
 
 export type OsLayout = 'us' | 'jis';

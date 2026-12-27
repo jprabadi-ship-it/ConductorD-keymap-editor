@@ -37,9 +37,18 @@ type PendingRequest = {
 
 const pendingRequests = new Map<number, PendingRequest>();
 
+// Bumped whenever the link goes away. The tables read from the device
+// (behavior names, macro slots) carry the epoch they were read in: ids are
+// handed out by the device and can be renumbered while it is gone
+// (settings_reset, firmware update), so a table from an earlier epoch must be
+// read again before anything is written with it. The old contents stay in
+// place until then -- the US/JIS switch and the config audit work from them
+// while disconnected.
+let connectionEpoch = 1;
+
 function resetConnectionState() {
   lastChargingSig = '';
-  macroTableLoaded = false;
+  connectionEpoch++;
   for (const pending of pendingRequests.values()) {
     clearTimeout(pending.timeout);
     pending.reject(new Error('Connection closed'));
@@ -765,8 +774,16 @@ export async function requestUnlock(): Promise<boolean> {
 }
 
 // Behavior cache: behaviorId -> { displayName, ... }
+// Outlives the connection; see behaviorTableIsCurrent for whether its ids are
+// the connected device's.
 // Exported for scripts/check-keycodes.mjs only.
 export const behaviorCache: Record<number, { displayName: string }> = {};
+let behaviorTableEpoch = 0;
+let behaviorTableRead: Promise<boolean> | null = null;
+
+function behaviorTableIsCurrent(): boolean {
+  return behaviorTableEpoch === connectionEpoch;
+}
 
 export async function listBehaviors(): Promise<number[]> {
   try {
@@ -786,31 +803,87 @@ export async function listBehaviors(): Promise<number[]> {
 // editor code change). Used by KeyConfig.tsx to offer them as an explicit
 // choice for layer-tap/mod-tap keys, instead of only ever being reachable
 // by having read one off the device previously.
-export async function listCustomHoldTapBehaviors(): Promise<{ id: number; name: string; kind: 'lt' | 'mt' }[]> {
-  const ids = await listBehaviors();
-  const result: { id: number; name: string; kind: 'lt' | 'mt' }[] = [];
-  for (const id of ids) {
-    const details = await getBehaviorDetails(id);
-    if (details && CUSTOM_HOLDTAP_RE.test(details.displayName)) {
-      result.push({ id, name: details.displayName, kind: /^lt/i.test(details.displayName) ? 'lt' : 'mt' });
-    }
-  }
-  return result;
+// Null when the device could not be asked, which is not the same as having none.
+export async function listCustomHoldTapBehaviors(): Promise<{ id: number; name: string; kind: 'lt' | 'mt' }[] | null> {
+  if (!(await ensureBehaviorsLoaded())) return null;
+  return getBehaviorCacheEntries()
+    .filter(b => CUSTOM_HOLDTAP_RE.test(b.displayName))
+    .map(b => ({ id: b.id, name: b.displayName, kind: /^lt/i.test(b.displayName) ? 'lt' : 'mt' }));
 }
 
 export async function getBehaviorDetails(behaviorId: number): Promise<{ displayName: string } | null> {
-  if (behaviorCache[behaviorId]) return behaviorCache[behaviorId];
-  try {
-    const resp = await sendRequest({ behaviors: { getBehaviorDetails: { behaviorId } } });
-    const details = resp.behaviors?.getBehaviorDetails;
-    if (details) {
-      behaviorCache[behaviorId] = { displayName: details.displayName || `b${behaviorId}` };
-      return behaviorCache[behaviorId];
+  if (isConnected() && !(await ensureBehaviorsLoaded())) return null;
+  return behaviorCache[behaviorId] ?? null;
+}
+
+// Makes sure behaviorCache describes the device that is connected now,
+// reading it once per connection. False when it does not (the read failed) or
+// when there is no table at all: ids must not be sent to the device then.
+// While disconnected the last table is as good as it gets.
+export async function ensureBehaviorsLoaded(): Promise<boolean> {
+  if (!isConnected()) return Object.keys(behaviorCache).length > 0;
+  if (behaviorTableIsCurrent()) return true;
+  behaviorTableRead ??= readBehaviorTable().finally(() => { behaviorTableRead = null; });
+  return behaviorTableRead;
+}
+
+// All or nothing when the device stops answering or is locked: a partly read
+// table would make the missing behaviors look like something the firmware does
+// not have.
+async function readBehaviorTable(): Promise<boolean> {
+  const epoch = connectionEpoch;
+  const ids = await listBehaviors();
+  if (ids.length === 0) return false;
+  const fresh: typeof behaviorCache = {};
+  for (const id of ids) {
+    try {
+      const resp = await sendRequest({ behaviors: { getBehaviorDetails: { behaviorId: id } } });
+      const details = resp.behaviors?.getBehaviorDetails;
+      if (details) fresh[id] = { displayName: details.displayName || `b${id}` };
+    } catch (e: any) {
+      const refused = /^Device error/.test(e.message) && !/UNLOCK_REQUIRED/.test(e.message);
+      if (refused) {
+        debugLog('WRN', 'USB', `The device lists behavior ${id} but cannot describe it: ${e.message}`);
+        continue;
+      }
+      debugLog('ERR', 'USB', `Behavior list not usable: getBehaviorDetails(${id}) failed: ${e.message}`);
+      return false;
     }
-    return null;
-  } catch {
-    return null;
   }
+  // The second test: the device went away meanwhile.
+  if (Object.keys(fresh).length === 0 || epoch !== connectionEpoch) return false;
+
+  moveRawBindings(fresh);
+  for (const id of Object.keys(behaviorCache)) delete behaviorCache[Number(id)];
+  Object.assign(behaviorCache, fresh);
+  behaviorTableEpoch = epoch;
+  debugLog('INF', 'USB', `Loaded ${Object.keys(behaviorCache).length} behavior details`);
+  return true;
+}
+
+// rawBindings holds ids of the table being replaced. Carry them over by name,
+// or every later look-up (US/JIS switch, audit, Write) would take them for
+// whatever behavior has that number now.
+function moveRawBindings(fresh: typeof behaviorCache) {
+  let moved = 0, dropped = 0;
+  for (const [key, raw] of Object.entries(rawBindings)) {
+    const name = behaviorCache[raw.behaviorId]?.displayName;
+    if (fresh[raw.behaviorId]?.displayName === name) continue;
+    const id = name === undefined ? undefined : behaviorIdByName(name, fresh);
+    if (id === undefined) {
+      delete rawBindings[key];
+      dropped++;
+    } else {
+      raw.behaviorId = id;
+      moved++;
+    }
+  }
+  if (moved || dropped) debugLog('WRN', 'USB', `Behavior ids were renumbered by the device: ${moved} key(s) carried over by name${dropped ? `, ${dropped} forgotten (behavior no longer in the firmware)` : ''}`);
+}
+
+function behaviorIdByName(name: string, table: typeof behaviorCache = behaviorCache): number | undefined {
+  const hit = Object.entries(table).find(([, b]) => b.displayName === name);
+  return hit && Number(hit[0]);
 }
 
 // HID Usage Code to key label
@@ -996,14 +1069,6 @@ export function hidToLabel(param: number): string {
 
 // Raw protobuf bindings from last Read, keyed by "layerId:posId"
 const rawBindings: Record<string, { behaviorId: number; param1: number; param2: number }> = {};
-
-// Reverse lookup: behavior displayName -> behaviorId
-function findBehaviorId(name: string): number | null {
-  for (const [id, info] of Object.entries(behaviorCache)) {
-    if (info.displayName.toLowerCase().includes(name.toLowerCase())) return Number(id);
-  }
-  return null;
-}
 
 // Reverse lookup tables (rebuilt on layout change)
 let LABEL_TO_USAGE: Record<string, number> = {};
@@ -1194,7 +1259,7 @@ export function decodeBinding(binding: { behaviorId: number; param1: number; par
     keyCode = 'TRANS';
   } else if (macroBehaviorIds.has(binding.behaviorId)) {
     type = 'basic';
-    const editorName = Object.entries(macroNameToDeviceId).find(([, id]) => id === binding.behaviorId)?.[0];
+    const editorName = Object.entries(knownMacroSlots()).find(([, id]) => id === binding.behaviorId)?.[0];
     const macroName = editorName || behaviorCache[binding.behaviorId]?.displayName || `macro_${binding.behaviorId}`;
     label = `&${macroName}`;
     keyCode = `&${macroName}`;
@@ -1204,19 +1269,18 @@ export function decodeBinding(binding: { behaviorId: number; param1: number; par
     keyCode = 'NONE';
   }
 
-  return { type, keyCode, label, behaviorId: binding.behaviorId, ...extra } as KeyBinding;
+  return { type, keyCode, label, behaviorId: binding.behaviorId, ...(beh && { behaviorName: beh.displayName }), ...extra } as KeyBinding;
 }
 
 export async function readKeymap(): Promise<any> {
   try {
     debugLog('INF', 'USB', 'Reading keymap from device...');
 
-    // Get behavior list first
-    const behaviorIds = await listBehaviors();
-    for (const bid of behaviorIds) {
-      await getBehaviorDetails(bid);
+    // Without the names, every key would be shown as something it is not.
+    if (!(await ensureBehaviorsLoaded())) {
+      debugLog('ERR', 'USB', 'Read keymap failed: the behavior list could not be read from the device');
+      return null;
     }
-    debugLog('INF', 'USB', `Loaded ${Object.keys(behaviorCache).length} behavior details`);
 
     const macroBehaviorIds = computeMacroBehaviorIds();
     const firmwareMacros: { id: number; name: string }[] = [...macroBehaviorIds].map(id => ({
@@ -2386,7 +2450,8 @@ export function getFreeMacroSlots(): number[] {
   return freeDeviceMacroSlots;
 }
 
-export function claimFreeMacroSlot(): number | null {
+export async function claimFreeMacroSlot(): Promise<number | null> {
+  if (!(await ensureMacroTableLoaded())) return null;
   return freeDeviceMacroSlots.shift() ?? null;
 }
 
@@ -2406,7 +2471,59 @@ export function registerMacroDeviceId(name: string, deviceId: number) {
   macroNameToDeviceId[name] = deviceId;
 }
 
-let macroTableLoaded = false;
+// What to remember about the slot a macro was just written to.
+export function macroSlotRef(deviceId: number): { deviceId: number; deviceSlot?: string } {
+  return { deviceId, deviceSlot: getBehaviorDisplayName(deviceId) };
+}
+
+// The slot that holds `macro` on the connected device, null when it is not
+// there, or 'unknown' when the device could not be asked. Never goes by
+// macro.deviceId alone: after a renumbering that is another macro's slot, and
+// deleting or writing there destroys it. `macros` is the editor's list.
+export async function findMacroSlot(
+  macro: import('../types').Macro,
+  macros: import('../types').Macro[],
+): Promise<number | null | 'unknown'> {
+  if (!(await ensureMacroTableLoaded())) return 'unknown';
+  const byName = macroNameToDeviceId[macro.name];
+  if (byName !== undefined) return byName;
+  // Renamed in the editor since it was written: the slot still has the old
+  // name. Not so if that name is another macro of the editor.
+  const slot = macro.deviceSlot === undefined ? undefined : behaviorIdByName(macro.deviceSlot);
+  if (slot === undefined || freeDeviceMacroSlots.includes(slot)) return null;
+  const holds = Object.entries(macroNameToDeviceId).find(([, id]) => id === slot)?.[0];
+  return holds !== undefined && !macros.some(m => m.name === holds) ? slot : null;
+}
+
+// Empties the macro's slot. True when the device no longer holds it.
+export async function deleteMacroFromDevice(
+  macro: import('../types').Macro,
+  macros: import('../types').Macro[],
+): Promise<boolean> {
+  const slot = await findMacroSlot(macro, macros);
+  if (slot === 'unknown') return false;
+  if (slot === null) return true;
+  if (!(await setMacro(slot, '', []))) return false;
+  await saveChanges();
+  releaseMacroSlot(slot);
+  return true;
+}
+
+let macroTableEpoch = 0;
+
+// Same contract as ensureBehaviorsLoaded, for the macro slots.
+async function ensureMacroTableLoaded(): Promise<boolean> {
+  if (!isConnected()) return macroTableEpoch > 0;
+  if (!(await ensureBehaviorsLoaded())) return false; // slots are identified by behavior name
+  if (macroTableEpoch !== connectionEpoch) await readMacrosFromDevice();
+  return macroTableEpoch === connectionEpoch;
+}
+
+// Editor macro name -> slot id, or nothing when the ids on hand belong to an
+// earlier connection.
+function knownMacroSlots(): Record<string, number> {
+  return !isConnected() || macroTableEpoch === connectionEpoch ? macroNameToDeviceId : {};
+}
 
 // Read the given slots back and confirm each holds real steps. A setMacro
 // that was acknowledged but never landed (or a Write that skipped the macro
@@ -2440,9 +2557,9 @@ export async function ensureMacrosOnDevice(
   // The slot table is only known after a Read; a connect alone leaves it
   // empty, so a stored deviceId cannot be trusted until the device has been
   // asked what is really in its slots.
-  if (!macroTableLoaded) {
-    await readMacrosFromDevice();
-    macroTableLoaded = true;
+  if (!(await ensureMacroTableLoaded())) {
+    debugLog('ERR', 'USB', 'The macro slots could not be read from the device');
+    return { assigned, failed: wanted };
   }
 
   for (const name of wanted) {
@@ -2455,7 +2572,7 @@ export async function ensureMacrosOnDevice(
       slot = macro.deviceId;
       freeDeviceMacroSlots = freeDeviceMacroSlots.filter(s => s !== slot);
     } else {
-      slot = claimFreeMacroSlot();
+      slot = await claimFreeMacroSlot();
     }
     if (slot === null) {
       debugLog('ERR', 'USB', `Macro "${name}" is not on the device and no free macro slot is left`);
@@ -2488,28 +2605,37 @@ function isDynamicSlot(name: string): boolean {
 
 export async function readMacrosFromDevice(): Promise<import('../types').Macro[] | null> {
   try {
+    const epoch = connectionEpoch;
     const result = await listAllMacros();
-    if (!result || result.macros.length === 0) return null;
+    if (!result) return null;
+    if (result.macros.length === 0) {
+      freeDeviceMacroSlots = [];
+      macroNameToDeviceId = {};
+      macroTableEpoch = epoch;
+      return null;
+    }
 
     const macros: import('../types').Macro[] = [];
-    freeDeviceMacroSlots = [];
+    const freeSlots: number[] = [];
+    // The firmware answers for every slot it lists, empty ones included, so
+    // no data means the read failed. Such a slot is not known to be free, and
+    // the macro in it is not known to be missing.
+    let complete = true;
 
     for (const summary of result.macros) {
       const data = await getMacroData(summary.id);
+      if (!data) {
+        complete = false;
+        continue;
+      }
 
       if (isDynamicSlot(summary.name)) {
-        const hasRealSteps = data && data.steps.length > 0 &&
-          data.steps.some(s => s.action !== 'waitMs' && s.value !== 0);
+        const hasRealSteps = data.steps.some(s => s.action !== 'waitMs' && s.value !== 0);
         if (!hasRealSteps) {
-          freeDeviceMacroSlots.push(summary.id);
+          freeSlots.push(summary.id);
           debugLog('INF', 'USB', `Free macro slot: ${summary.name} (id=${summary.id})`);
           continue;
         }
-      }
-
-      if (!data) {
-        macros.push({ name: summary.name, waitMs: 30, tapMs: 30, bindings: [], deviceId: summary.id });
-        continue;
       }
 
       const bindings: import('../types').MacroStep[] = [];
@@ -2537,15 +2663,20 @@ export async function readMacrosFromDevice(): Promise<import('../types').Macro[]
         }
       }
 
-      macros.push({ name: data.name, waitMs: data.waitMs || 30, tapMs: data.tapMs || 30, bindings: merged, deviceId: summary.id });
+      macros.push({ name: data.name, waitMs: data.waitMs || 30, tapMs: data.tapMs || 30, bindings: merged, ...macroSlotRef(summary.id) });
     }
+    if (!complete || epoch !== connectionEpoch) {
+      debugLog('ERR', 'USB', 'readMacrosFromDevice: some macro slots could not be read; nothing will be written to macro slots until a full read succeeds');
+      return macros;
+    }
+    freeDeviceMacroSlots = freeSlots;
     macroNameToDeviceId = {};
     for (const m of macros) {
       if (m.deviceId !== undefined) {
         macroNameToDeviceId[m.name] = m.deviceId;
       }
     }
-    macroTableLoaded = true;
+    macroTableEpoch = epoch;
     debugLog('INF', 'USB', `readMacrosFromDevice: ${macros.length} macros loaded, ${freeDeviceMacroSlots.length} free slots`);
     return macros;
   } catch (e: any) {
@@ -2719,13 +2850,6 @@ export function isSameKeyPress(labelA: string | undefined, codeA: string | undef
   return a !== 0 && a === labelToParam(labelB, codeB);
 }
 
-export async function ensureBehaviorsLoaded(): Promise<void> {
-  if (Object.keys(behaviorCache).length === 0) {
-    const ids = await listBehaviors();
-    for (const bid of ids) await getBehaviorDetails(bid);
-  }
-}
-
 // Behavior-name -> behaviorId lookup, shared by resolveKeyBindingRpc and
 // behaviorIdsByType (the keymap Write) so both use the same matching
 // rules (exact/specific matches first to avoid e.g. "toggle" colliding with
@@ -2761,7 +2885,9 @@ export function computeBehByType(cache: typeof behaviorCache = behaviorCache): R
 // callers skip the combo / show an error rather than storing &kp 0 -- those
 // RPCs don't validate params the way setLayerBinding does.
 export async function resolveKeyBindingRpc(binding: KeyBinding): Promise<WireBinding | null> {
-  await ensureBehaviorsLoaded();
+  if (!(await ensureBehaviorsLoaded())) return null;
+  // A macro only a combo uses is looked up here and nowhere else in a Write.
+  if (isMacroBinding(binding)) await ensureMacroTableLoaded();
   const wire = encodeKeyBinding(binding, undefined, computeBehByType());
   return 'reason' in wire ? null : wire;
 }
@@ -2773,7 +2899,7 @@ export async function resolveKeyBindingRpc(binding: KeyBinding): Promise<WireBin
 // name); older firmware sends no name, so those get a synthetic placeholder
 // that App.tsx's Read merge can override with a local name.
 export async function getCombosFromDevice(): Promise<import('../types').Combo[] | null> {
-  await ensureBehaviorsLoaded();
+  if (!(await ensureBehaviorsLoaded())) return null;
   try {
     const resp = await sendRequest({ combo: { getCombos: true } });
     const data = resp.combo?.getCombos;
@@ -2858,15 +2984,81 @@ function wireComboMatchesDevice(local: WireCombo, dev: any): boolean {
   return true;
 }
 
+function deviceComboToWire(dev: any): WireCombo {
+  return {
+    name: dev.name || '',
+    positions: [...(dev.keyPositions || [])],
+    binding: {
+      behaviorId: dev.binding?.behaviorId ?? 0,
+      param1: dev.binding?.param1 ?? 0,
+      param2: dev.binding?.param2 ?? 0,
+    },
+    timeoutMs: dev.timeoutMs || 50,
+    layerMask: dev.layerMask ?? 0,
+    requirePriorIdleMs: dev.requirePriorIdleMs ?? 0,
+    slowRelease: !!dev.slowRelease,
+  };
+}
+
+// Which combo goes to which device index when some editor combos (`skipped`)
+// could not be converted. Going by index would write the next combo over the
+// skipped one, so match by content, then name, then keys, and leave every
+// device combo that nothing matches alone -- it may be the skipped one.
+function placeCombosKeepingDevice(
+  wireCombos: WireCombo[],
+  deviceCombos: any[],
+  skipped: { name: string; positions: number[] }[],
+): { slots: (WireCombo | null)[]; extra: WireCombo[] } {
+  const slots: (WireCombo | null)[] = deviceCombos.map(() => null);
+  const kept = new Set<number>();
+  const keysOf = (positions: number[]) => [...positions].sort((a, b) => a - b).join(',');
+  const sameName = (c: { name: string }, dev: any) => c.name !== '' && c.name === dev.name;
+  const sameKeys = (c: { positions: number[] }, dev: any) => keysOf(c.positions) === keysOf(dev.keyPositions || []);
+  const findFree = (matches: (dev: any) => boolean) =>
+    deviceCombos.findIndex((dev, i) => slots[i] === null && !kept.has(i) && matches(dev));
+
+  for (const matches of [sameName, sameKeys]) {
+    skipped = skipped.filter(c => {
+      const i = findFree(dev => matches(c, dev));
+      if (i >= 0) kept.add(i);
+      return i < 0;
+    });
+  }
+  let rest = wireCombos;
+  for (const matches of [wireComboMatchesDevice, sameName, sameKeys]) {
+    rest = rest.filter(c => {
+      const i = findFree(dev => matches(c, dev));
+      if (i >= 0) slots[i] = c;
+      return i < 0;
+    });
+  }
+  return { slots, extra: rest };
+}
+
+export interface ComboWriteResult {
+  ok: boolean;
+  // What the device should hold now, for verifyDeviceState. Null when nothing
+  // was attempted.
+  expected: WireCombo[] | null;
+  // Names of the combos that could not be converted and were not written.
+  skipped: string[];
+}
+
 // Syncs the local combo list to the device with a positional diff: combos at
 // matching indexes are compared field by field and only rewritten (setCombo)
 // when they actually differ, extra local combos are added, extra device
 // combos removed from the end down. The previous implementation was a full
 // delete-all + re-add on every Write (~2 RPCs per combo, several seconds),
 // which also made touching nothing cost as much as changing everything.
-// Returns the wire-form list actually intended for the device so the caller
-// can verify it landed (see verifyDeviceState).
-export async function writeCombosToDevice(combos: import('../types').Combo[]): Promise<{ ok: boolean; expected: WireCombo[] }> {
+// Once any local combo cannot be converted, nothing is removed and no index is
+// reused (placeCombosKeepingDevice): the device's copy may be the only one
+// that still works.
+export async function writeCombosToDevice(combos: import('../types').Combo[]): Promise<ComboWriteResult> {
+  if (!(await ensureBehaviorsLoaded())) {
+    debugLog('ERR', 'USB', 'Combos not written: the behavior list could not be read from the device');
+    return { ok: false, expected: null, skipped: combos.map(c => c.name) };
+  }
+
   // wireCombos is what we WANT on the device -- the caller (App.tsx) hands
   // this straight to verifyDeviceState() as its ground truth, independent of
   // whether every RPC below actually lands. It must survive a partial
@@ -2877,28 +3069,34 @@ export async function writeCombosToDevice(combos: import('../types').Combo[]): P
   // touched, but the caller couldn't tell that from an empty expected set.
   let ok = true;
   const wireCombos: WireCombo[] = [];
+  const skipped: { name: string; positions: number[] }[] = [];
   for (const combo of combos) {
+    // Firmware-side storage is 32 bytes including the NUL, and nanopb
+    // rejects the whole message if the string exceeds that, so truncate
+    // by UTF-8 bytes (names can be Japanese). Firmware older than
+    // 0.6.12's name support simply ignores the field.
+    const name = truncateUtf8(combo.name || '', 31);
+    let positions: number[] = [];
+    const skip = (why: string) => {
+      debugLog('ERR', 'USB', `Skipping combo "${combo.name}": ${why}`);
+      skipped.push({ name, positions });
+      ok = false;
+    };
     try {
+      positions = keyIdsToPositions(combo.keyPositions);
       const rpcBinding = await resolveKeyBindingRpc(combo.binding);
       if (!rpcBinding) {
-        debugLog('WRN', 'USB', `Skipping combo "${combo.name}": unresolvable binding (${combo.binding.type}/${combo.binding.keyCode})`);
-        ok = false;
+        skip(`unresolvable binding (${combo.binding.type}/${combo.binding.keyCode})`);
         continue;
       }
-      const positions = keyIdsToPositions(combo.keyPositions);
       if (positions.length < 2) {
-        debugLog('WRN', 'USB', `Skipping combo "${combo.name}": fewer than 2 key positions`);
-        ok = false;
+        skip('fewer than 2 key positions');
         continue;
       }
       let layerMask = 0;
       for (const l of combo.layers || []) layerMask |= (1 << l);
       wireCombos.push({
-        // Firmware-side storage is 32 bytes including the NUL, and nanopb
-        // rejects the whole message if the string exceeds that, so truncate
-        // by UTF-8 bytes (names can be Japanese). Firmware older than
-        // 0.6.12's name support simply ignores the field.
-        name: truncateUtf8(combo.name || '', 31),
+        name,
         positions,
         binding: rpcBinding,
         timeoutMs: combo.timeoutMs || 50,
@@ -2907,10 +3105,10 @@ export async function writeCombosToDevice(combos: import('../types').Combo[]): P
         slowRelease: !!combo.slowRelease,
       });
     } catch (e: any) {
-      debugLog('ERR', 'USB', `Skipping combo "${combo.name}": ${e.message}`);
-      ok = false;
+      skip(e.message);
     }
   }
+  const skippedNames = skipped.map(c => c.name);
 
   let deviceCombos: any[] = [];
   try {
@@ -2923,78 +3121,73 @@ export async function writeCombosToDevice(combos: import('../types').Combo[]): P
     // still give an honest (if unhappy) report against whatever's actually
     // on the device, rather than the "expected 0" false alarm.
     debugLog('ERR', 'USB', `writeCombosToDevice: failed to read current device combos, aborting sync: ${e.message}`);
-    return { ok: false, expected: wireCombos };
+    return { ok: false, expected: wireCombos, skipped: skippedNames };
   }
+
+  const keepDevice = skipped.length > 0;
+  const { slots, extra } = keepDevice
+    ? placeCombosKeepingDevice(wireCombos, deviceCombos, skipped)
+    : { slots: wireCombos.slice(0, deviceCombos.length), extra: wireCombos.slice(deviceCombos.length) };
 
   let updated = 0;
   let added = 0;
   let removed = 0;
   let unchanged = 0;
+  const comboMessage = (c: WireCombo) => ({
+    keyPositions: c.positions,
+    binding: c.binding,
+    timeoutMs: c.timeoutMs,
+    layerMask: c.layerMask,
+    requirePriorIdleMs: c.requirePriorIdleMs,
+    slowRelease: c.slowRelease,
+    name: c.name,
+  });
 
-  // Overlapping indexes: rewrite in place only where something differs.
-  const overlap = Math.min(wireCombos.length, deviceCombos.length);
-  for (let i = 0; i < overlap; i++) {
-    if (wireComboMatchesDevice(wireCombos[i], deviceCombos[i])) {
+  // Indexes the device already has: rewrite in place only where something
+  // differs.
+  for (let i = 0; i < slots.length; i++) {
+    const wire = slots[i];
+    if (!wire) continue;
+    if (wireComboMatchesDevice(wire, deviceCombos[i])) {
       unchanged++;
       continue;
     }
     try {
-      const setResp = await sendRequest({
-        combo: {
-          setCombo: {
-            index: i,
-            combo: {
-              keyPositions: wireCombos[i].positions,
-              binding: wireCombos[i].binding,
-              timeoutMs: wireCombos[i].timeoutMs,
-              layerMask: wireCombos[i].layerMask,
-              requirePriorIdleMs: wireCombos[i].requirePriorIdleMs,
-              slowRelease: wireCombos[i].slowRelease,
-              name: wireCombos[i].name,
-            },
-          },
-        },
-      });
+      const setResp = await sendRequest({ combo: { setCombo: { index: i, combo: comboMessage(wire) } } });
       if ((setResp.combo?.setCombo ?? 0) !== 0) {
-        debugLog('WRN', 'USB', `Failed to update combo "${combos[i]?.name}" at ${i}: code ${setResp.combo?.setCombo}`);
+        debugLog('WRN', 'USB', `Failed to update combo "${wire.name}" at ${i}: code ${setResp.combo?.setCombo}`);
         ok = false;
       } else {
         updated++;
       }
     } catch (e: any) {
-      debugLog('ERR', 'USB', `Failed to update combo "${combos[i]?.name}" at ${i}: ${e.message}`);
+      debugLog('ERR', 'USB', `Failed to update combo "${wire.name}" at ${i}: ${e.message}`);
       ok = false;
     }
   }
 
   // Extra local combos: append.
-  for (let i = overlap; i < wireCombos.length; i++) {
+  for (const wire of extra) {
     try {
-      const addResp = await sendRequest({
-        combo: {
-          addCombo: {
-            combo: {
-              keyPositions: wireCombos[i].positions,
-              binding: wireCombos[i].binding,
-              timeoutMs: wireCombos[i].timeoutMs,
-              layerMask: wireCombos[i].layerMask,
-              requirePriorIdleMs: wireCombos[i].requirePriorIdleMs,
-              slowRelease: wireCombos[i].slowRelease,
-              name: wireCombos[i].name,
-            },
-          },
-        },
-      });
+      const addResp = await sendRequest({ combo: { addCombo: { combo: comboMessage(wire) } } });
       if (addResp.combo?.addCombo?.ok === undefined) {
-        debugLog('WRN', 'USB', `Failed to add combo "${wireCombos[i].name}": ${JSON.stringify(addResp.combo?.addCombo)}`);
+        debugLog('WRN', 'USB', `Failed to add combo "${wire.name}": ${JSON.stringify(addResp.combo?.addCombo)}`);
         ok = false;
       } else {
         added++;
       }
     } catch (e: any) {
-      debugLog('ERR', 'USB', `Failed to add combo "${wireCombos[i].name}": ${e.message}`);
+      debugLog('ERR', 'USB', `Failed to add combo "${wire.name}": ${e.message}`);
       ok = false;
     }
+  }
+
+  if (keepDevice) {
+    const left = slots.filter(c => c === null).length;
+    debugLog('WRN', 'USB', `Combo sync: ${skipped.length} combo(s) could not be converted, so none were removed from the device (${left} left as they are there)`);
+    debugLog('INF', 'USB', `Combo sync: ${unchanged} unchanged, ${updated} updated, ${added} added`);
+    const expected = [...slots.map((c, i) => c ?? deviceComboToWire(deviceCombos[i])), ...extra];
+    return { ok, expected, skipped: skippedNames };
   }
 
   // Extra device combos: remove from the end down so indexes stay stable.
@@ -3009,7 +3202,7 @@ export async function writeCombosToDevice(combos: import('../types').Combo[]): P
   }
 
   debugLog('INF', 'USB', `Combo sync: ${unchanged} unchanged, ${updated} updated, ${added} added, ${removed} removed`);
-  return { ok, expected: wireCombos };
+  return { ok, expected: wireCombos, skipped: skippedNames };
 }
 
 // --- Editor binding -> wire triple -------------------------------------
@@ -3045,6 +3238,38 @@ function modTapHoldUsage(binding: KeyBinding): number | null {
   return usage >= 0x700E0 && usage <= 0x700E7 ? usage : null;
 }
 
+export function isMacroBinding(binding: KeyBinding): boolean {
+  return binding.type === 'basic' && !!binding.keyCode?.startsWith('&') && binding.keyCode.length > 1;
+}
+
+// The custom hold-tap (lt6_j, ...) a layer-tap/mod-tap key is meant to use:
+// its id on this device, undefined for the generic &lt/&mt, or the reason it
+// cannot be written. Goes by name: the stored id is the number the behavior
+// had when the key was read, possibly before the device renumbered them.
+function customHoldTapId(binding: KeyBinding, raw: WireBinding | undefined): number | undefined | { reason: string } {
+  // A key switched between layer-tap and mod-tap keeps the old behavior, whose
+  // parameters mean something else.
+  const fits = (name: string | undefined) => name !== undefined && CUSTOM_HOLDTAP_RE.test(name) &&
+    /^lt/i.test(name) === (binding.type === 'layer-tap');
+
+  if (binding.behaviorName !== undefined) {
+    if (!fits(binding.behaviorName)) return undefined;
+    return behaviorIdByName(binding.behaviorName) ??
+      { reason: `the firmware has no "${binding.behaviorName}" behavior -- choose another one for this key` };
+  }
+  // Saved before names were kept (up to v0.38.80): only the id is left.
+  if (binding.behaviorId === undefined) return undefined;
+  const name = behaviorCache[binding.behaviorId]?.displayName;
+  if (fits(name)) return binding.behaviorId;
+  const isGeneric = name === (binding.type === 'layer-tap' ? 'Layer-Tap' : 'Mod-Tap');
+  if (!isGeneric && raw && fits(behaviorCache[raw.behaviorId]?.displayName)) {
+    // The id names something that is no hold-tap, so it is likely stale. Keep
+    // the custom one the device has on this key rather than downgrade it.
+    return raw.behaviorId;
+  }
+  return undefined;
+}
+
 // Converts one key of the editor's keymap to what setLayerBinding takes, or
 // says why it cannot. `raw` is the device's current binding for that key,
 // passed through for binding types the editor does not model.
@@ -3059,19 +3284,20 @@ export function encodeKeyBinding(
       : { behaviorId: behByType[type], param1, param2 };
   // Preserve a custom hold-tap (lt6_j, ...) instead of downgrading to the
   // generic built-in &lt/&mt, whatever the reason the key is written.
-  const customHoldTap = binding.behaviorId !== undefined &&
-    CUSTOM_HOLDTAP_RE.test(behaviorCache[binding.behaviorId]?.displayName ?? '')
-    ? binding.behaviorId : undefined;
+  const makeHoldTap = (type: 'lt' | 'mt', hold: number, tap: number): WireBinding | { reason: string } => {
+    const custom = customHoldTapId(binding, raw);
+    if (custom === undefined) return make(type, hold, tap);
+    return typeof custom === 'number' ? { behaviorId: custom, param1: hold, param2: tap } : custom;
+  };
 
   switch (binding.type) {
     case 'basic': {
       const code = binding.keyCode ?? '';
-      if (code.startsWith('&') && code.length > 1) {
+      if (isMacroBinding(binding)) {
         const macroName = code.substring(1);
         // Editor macro name -> slot first, then the firmware's own name.
-        const id = macroNameToDeviceId[macroName] ??
-          Number(Object.entries(behaviorCache).find(([, b]) => b.displayName === macroName)?.[0] ?? NaN);
-        return Number.isNaN(id)
+        const id = knownMacroSlots()[macroName] ?? behaviorIdByName(macroName);
+        return id === undefined
           ? { reason: `macro "${macroName}" is not on the device` }
           : { behaviorId: id, param1: 0, param2: 0 };
       }
@@ -3113,9 +3339,7 @@ export function encodeKeyBinding(
     case 'layer-tap': {
       const tap = labelToParam(binding.tapLabel || binding.label, binding.tapKeyCode || '') >>> 0;
       if (tap === 0) return { reason: 'no HID usage for the tap key' };
-      return customHoldTap !== undefined
-        ? { behaviorId: customHoldTap, param1: binding.layer ?? 0, param2: tap }
-        : make('lt', binding.layer ?? 0, tap);
+      return makeHoldTap('lt', binding.layer ?? 0, tap);
     }
     case 'mod-tap': {
       const hold = modTapHoldUsage(binding);
@@ -3123,9 +3347,7 @@ export function encodeKeyBinding(
       const tapKey = binding.tapLabel || binding.label;
       const tap = labelToParam(tapKey, binding.tapKeyCode || tapKey) >>> 0;
       if (tap === 0) return { reason: 'no HID usage for the tap key' };
-      return customHoldTap !== undefined
-        ? { behaviorId: customHoldTap, param1: hold, param2: tap }
-        : make('mt', hold, tap);
+      return makeHoldTap('mt', hold, tap);
     }
     default:
       return raw ?? { reason: `"${binding.type}" keys are not supported` };
@@ -3176,10 +3398,12 @@ export async function findUnsyncedKeys(layers: Layer[], dirtyKeys: Set<string>):
       }
       if (wire.param1 === raw.param1 && wire.param2 === raw.param2) {
         if (wire.behaviorId === raw.behaviorId) continue;
-        // Same hold and tap, only a different hold-tap flavor. Behavior ids
-        // are handed out by the device and may be renumbered after a reset,
-        // so the editor's stored id is no proof of which one was meant.
-        if (key.binding.type === device.type && (device.type === 'layer-tap' || device.type === 'mod-tap')) {
+        // Same hold and tap, only a different hold-tap behavior. Worth asking
+        // about when the editor knows by name that a custom one was meant (the
+        // J/Z incident); an id alone is no proof, since the device may have
+        // renumbered them.
+        if (key.binding.type === device.type && (device.type === 'layer-tap' || device.type === 'mod-tap') &&
+            !CUSTOM_HOLDTAP_RE.test(key.binding.behaviorName ?? '')) {
           debugLog('WRN', 'USB', `  Compare ${key.id}@L${layer.index}: hold-tap behavior differs (editor=${wire.behaviorId}, device=${raw.behaviorId}), left as it is`);
           continue;
         }
@@ -3199,7 +3423,9 @@ function isSameBinding(a: KeyBinding, b: KeyBinding): boolean {
   const mods = (k: KeyBinding) => [...(k.modifiers ?? [])].sort().join(',');
   return a.keyCode === b.keyCode && a.label === b.label && a.layer === b.layer &&
     (a.tapLabel ?? '') === (b.tapLabel ?? '') && mods(a) === mods(b) &&
-    (a.behaviorId === undefined || a.behaviorId === b.behaviorId);
+    (a.behaviorName !== undefined && b.behaviorName !== undefined
+      ? a.behaviorName === b.behaviorName
+      : a.behaviorId === undefined || a.behaviorId === b.behaviorId);
 }
 
 // Returns the raw triples actually sent per position key ("layer:posId"),
@@ -3219,11 +3445,11 @@ export async function writeKeymapToDevice(layers: Layer[], dirtyKeys?: Set<strin
     return { ok: false, written: {}, failedKeys: [] };
   }
 
-  // Ensure behaviors are loaded
-  if (Object.keys(behaviorCache).length === 0) {
-    const ids = await listBehaviors();
-    for (const bid of ids) await getBehaviorDetails(bid);
+  if (!(await ensureBehaviorsLoaded())) {
+    debugLog('ERR', 'USB', 'Keys not written: the behavior list could not be read from the device');
+    return { ok: false, written: {}, failedKeys: [...(dirtyKeys ?? [])] };
   }
+  if (layers.some(l => l.keys.some(k => isMacroBinding(k.binding)))) await ensureMacroTableLoaded();
 
   const behByType = behaviorIdsByType();
   // Log all behaviors for debugging
@@ -3258,8 +3484,8 @@ export async function writeKeymapToDevice(layers: Layer[], dirtyKeys?: Set<strin
       // Only for a key that is still a macro key: switching its Type (to
       // None, Trans, ...) keeps the old `&name` in keyCode, and such a key
       // would otherwise be rewritten on every Write.
-      if (!isDirty && !exact && key.binding.type === 'basic' && key.binding.keyCode?.startsWith('&') && key.binding.keyCode.length > 1) {
-        const expected = macroNameToDeviceId[key.binding.keyCode.substring(1)];
+      if (!isDirty && !exact && isMacroBinding(key.binding)) {
+        const expected = knownMacroSlots()[key.binding.keyCode.substring(1)];
         if (expected !== undefined && raw?.behaviorId !== expected) {
           debugLog('INF', 'USB', `  ${posId}@L${layer.index}: device binding (beh=${raw?.behaviorId ?? '?'}) does not reference macro slot ${expected} -- rewriting`);
           isDirty = true;
@@ -3317,7 +3543,7 @@ export async function writeKeymapToDevice(layers: Layer[], dirtyKeys?: Set<strin
 // human-readable mismatch list (empty = verified clean).
 export async function verifyDeviceState(
   expectedKeys: Record<string, { behaviorId: number; param1: number; param2: number }>,
-  expectedCombos: WireCombo[],
+  expectedCombos: WireCombo[] | null,
 ): Promise<{ ok: boolean; mismatches: string[] }> {
   const mismatches: string[] = [];
   try {
@@ -3337,6 +3563,7 @@ export async function verifyDeviceState(
       }
     }
 
+    if (expectedCombos === null) return { ok: mismatches.length === 0, mismatches };
     const resp = await sendRequest({ combo: { getCombos: true } });
     const deviceCombos: any[] = resp.combo?.getCombos?.combos ?? [];
     if (deviceCombos.length !== expectedCombos.length) {

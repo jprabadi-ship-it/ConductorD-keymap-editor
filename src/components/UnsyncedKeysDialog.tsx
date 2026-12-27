@@ -28,6 +28,12 @@ function describe(b: KeyBinding): string {
   }
 }
 
+// Two hold-taps can differ in nothing but the behavior behind them (lt6_j vs
+// the standard one), which would list the same text on both sides.
+function holdTapNote(k: UnsyncedKey, b: KeyBinding): string {
+  return describe(k.editor) === describe(k.device) && b.behaviorName ? ` [${b.behaviorName}]` : '';
+}
+
 // Shown before a Write when keys the user did not touch differ from the
 // device (see findUnsyncedKeys). Either side may be the right one, so both
 // are listed and nothing is preselected.
@@ -62,8 +68,8 @@ export function UnsyncedKeysDialog({ keys, editedCount, layers, onChoose }: Prop
                   {items.map(k => (
                     <tr key={k.rawKey}>
                       <td>{positionName(k.posId)}</td>
-                      <td>{describe(k.editor)}</td>
-                      <td>{describe(k.device)}</td>
+                      <td>{describe(k.editor)}{holdTapNote(k, k.editor)}</td>
+                      <td>{describe(k.device)}{holdTapNote(k, k.device)}</td>
                     </tr>
                   ))}
                 </tbody>

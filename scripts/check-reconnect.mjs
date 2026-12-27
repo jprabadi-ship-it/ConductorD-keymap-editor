@@ -1,0 +1,429 @@
+#!/usr/bin/env node
+// Checks that the editor follows a device whose behavior ids were renumbered
+// while it was away (settings_reset, firmware update), and never deletes
+// combos it could not convert.
+//
+// Runs the real src/services/usbService.ts against a fake keyboard on
+// navigator.serial (same framing and protobuf as the firmware). The only thing
+// a scenario may do to provoke a renumbering is unplug the fake and plug it
+// back in: clearing the service's tables by hand here would hide exactly the
+// bug this script is for.
+//
+//   npm run check:reconnect
+//
+// Exit status 1 on any failure.
+import { createServer } from 'vite';
+import protobuf from 'protobufjs';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
+const VERBOSE = process.argv.includes('--verbose');
+
+const protoJson = JSON.parse(readFileSync(`${ROOT}/src/data/zmk-studio-proto.json`, 'utf8'));
+const protoRoot = protobuf.Root.fromJSON({ nested: protoJson.nested ?? protoJson });
+const Request = protoRoot.lookupType('zmk.studio.Request');
+const Response = protoRoot.lookupType('zmk.studio.Response');
+
+const SOF = 171, ESC = 172, EOF = 173;
+const KEY_COUNT = 42;
+const J = 15, Z = 20; // R10, L20 in KEY_ORDER
+const KP = 0x070000;
+
+const BEHAVIORS = [
+  'Key Press', 'Mod-Tap', 'Layer-Tap', 'Momentary Layer', 'Toggle Layer', 'None', 'Transparent',
+  'Mouse Key Press', 'Bluetooth', 'mt_shift', 'lt6_j', 'mt_shift_z', 'm_dyn_0', 'm_dyn_1', 'm_dyn_2',
+];
+
+class FakeKeyboard {
+  constructor() {
+    this.names = [...BEHAVIORS];
+    this.macros = {}; // slot name -> { name, steps }
+    this.combos = [];
+    this.fail = new Set(); // RPCs answered with an error
+    this.log = [];
+    this.factoryKeymap();
+    this.reader = null;
+  }
+  id(name) { const i = this.names.indexOf(name); return i < 0 ? undefined : i + 1; }
+  nameOf(id) { return this.names[id - 1]; }
+  // Stored by name, like a keymap that survives a firmware update: ids are
+  // only how it is reported.
+  factoryKeymap() {
+    this.keys = Array.from({ length: KEY_COUNT }, (_, i) => ({ beh: 'Key Press', param1: KP + 4 + (i % 26), param2: 0 }));
+    this.keys[J] = { beh: 'lt6_j', param1: 6, param2: KP + 0x0D };
+    this.keys[Z] = { beh: 'mt_shift_z', param1: 0x0700E1, param2: KP + 0x1D };
+    this.keys[1] = { beh: 'Key Press', param1: KP + 47, param2: 0 }; // '[' on US, '@' on JIS
+  }
+  combo(name, positions, beh, param1 = 0) {
+    return { keyPositions: positions, beh, param1, param2: 0, timeoutMs: 50, requirePriorIdleMs: 0, layerMask: 1, slowRelease: false, name };
+  }
+  wire(b) { return { behaviorId: this.id(b.beh) ?? 0, param1: b.param1, param2: b.param2 }; }
+  unwire(b) { return { beh: this.nameOf(b.behaviorId) ?? `?${b.behaviorId}`, param1: b.param1, param2: b.param2 }; }
+
+  // --- the serial port ---
+  async open() {
+    const queue = [];
+    let waiting = null, dead = null;
+    this.push = bytes => { if (waiting) { waiting.resolve({ value: bytes, done: false }); waiting = null; } else queue.push(bytes); };
+    this.kill = () => {
+      dead = Object.assign(new Error('The device has been lost.'), { name: 'NetworkError' });
+      if (waiting) { waiting.reject(dead); waiting = null; }
+    };
+    let buf = [], esc = false, inFrame = false;
+    this.readable = { getReader: () => ({
+      read: () => dead ? Promise.reject(dead)
+        : queue.length ? Promise.resolve({ value: queue.shift(), done: false })
+        : new Promise((resolve, reject) => { waiting = { resolve, reject }; }),
+      cancel: async () => { if (waiting) { waiting.resolve({ done: true }); waiting = null; } },
+      releaseLock() {},
+    }) };
+    this.writable = { getWriter: () => ({
+      write: async bytes => {
+        if (dead) throw dead;
+        for (const b of bytes) {
+          if (esc) { buf.push(b); esc = false; }
+          else if (b === ESC) esc = true;
+          else if (b === SOF) { buf = []; inFrame = true; }
+          else if (b === EOF && inFrame) { inFrame = false; this.answer(Request.decode(new Uint8Array(buf))); }
+          else buf.push(b);
+        }
+      },
+      close: async () => {}, releaseLock() {},
+    }) };
+  }
+  async close() {}
+
+  answer(req) {
+    const sub = ['core', 'behaviors', 'keymap', 'combo', 'macros', 'pointing'].find(s => req[s]);
+    const rpc = Object.keys(req[sub]).find(k => Object.hasOwn(req[sub], k));
+    const arg = req[sub][rpc];
+    this.log.push(rpc);
+    const result = this.fail.has(rpc) ? undefined : this.handle(rpc, arg);
+    const rr = { requestId: req.requestId };
+    if (result === undefined) rr.meta = { simpleError: this.fail.has(rpc) ? 0 : 2 };
+    else rr[sub] = { [rpc]: result };
+    const body = Response.encode(Response.fromObject({ requestResponse: rr })).finish();
+    const out = [SOF];
+    for (const b of body) { if (b === SOF || b === ESC || b === EOF) out.push(ESC); out.push(b); }
+    out.push(EOF);
+    setTimeout(() => this.push(new Uint8Array(out)), 0);
+  }
+  handle(rpc, a) {
+    switch (rpc) {
+      case 'getLockState': return 1;
+      case 'listAllBehaviors': return { behaviors: this.names.map((_, i) => i + 1) };
+      case 'getBehaviorDetails': return this.nameOf(a.behaviorId) && { id: a.behaviorId, displayName: this.nameOf(a.behaviorId), metadata: [] };
+      case 'getKeymap': return { layers: Array.from({ length: 7 }, (_, id) => ({
+        id, name: id ? `Layer ${id}` : 'BASE', color: 0,
+        bindings: this.keys.map(k => this.wire(id ? { beh: 'Transparent', param1: 0, param2: 0 } : k)),
+      })), availableLayers: 0, maxLayerNameLength: 20 };
+      case 'setLayerBinding':
+        if (a.layerId !== 0) return 1; // only the base layer is modelled
+        if (!this.nameOf(a.binding.behaviorId)) return 2;
+        this.keys[a.keyPosition] = this.unwire(a.binding);
+        return 0;
+      case 'saveChanges': return { ok: true };
+      case 'getCombos': return { combos: this.combos.map(({ beh, param1, param2, ...c }) => ({ ...c, binding: this.wire({ beh, param1, param2 }) })), maxCombos: 16 };
+      case 'setCombo': case 'addCombo': {
+        const { binding, ...c } = a.combo.toJSON ? { ...a.combo } : a.combo;
+        const stored = { keyPositions: [...a.combo.keyPositions], timeoutMs: c.timeoutMs, requirePriorIdleMs: a.combo.requirePriorIdleMs, layerMask: a.combo.layerMask, slowRelease: a.combo.slowRelease, name: a.combo.name, ...this.unwire(binding) };
+        if (rpc === 'addCombo') { this.combos.push(stored); return { ok: this.combos.length - 1 }; }
+        this.combos[a.index] = stored;
+        return 0;
+      }
+      case 'removeCombo': this.combos.splice(a.index, 1); return 0;
+      case 'listAllMacros': return { macros: this.names.filter(n => n.startsWith('m_dyn_')).map(n => ({ id: this.id(n), name: this.macros[n]?.name || n, stepCount: this.macros[n]?.steps.length ?? 0 })), maxMacros: 16 };
+      case 'getMacroData': {
+        const slot = this.nameOf(a.macroId);
+        if (!slot?.startsWith('m_dyn_')) return { err: 2 };
+        return { macro: { id: a.macroId, name: this.macros[slot]?.name || slot, steps: this.macros[slot]?.steps ?? [], waitMs: 30, tapMs: 30 } };
+      }
+      case 'setMacro': {
+        const slot = this.nameOf(a.macro.id);
+        if (!slot?.startsWith('m_dyn_')) return 2;
+        this.macros[slot] = { name: a.macro.name, steps: a.macro.steps.map(s => ({ actionType: s.actionType, value: s.value })) };
+        return 0;
+      }
+    }
+    return undefined;
+  }
+
+  // --- what happens to it on the desk ---
+  async unplug() { this.kill(); await tick(); }
+  // A firmware update adds a behavior ahead of the others: every id moves by
+  // one, so an old id names the neighbouring behavior. Stored data survives.
+  updateFirmware({ drop } = {}) { this.names = ['Sticky Key', ...this.names.filter(n => n !== drop)]; }
+  settingsReset() {
+    this.names = ['Sticky Key', ...this.names];
+    this.macros = {};
+    this.combos = [this.combo('factory', [17, 18], 'Momentary Layer', 5)];
+    this.factoryKeymap();
+  }
+}
+
+const tick = (ms = 5) => new Promise(r => setTimeout(r, ms));
+const serialListeners = [];
+let currentPort = null;
+Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { serial: {
+  requestPort: async () => currentPort,
+  getPorts: async () => [currentPort],
+  addEventListener: (_, cb) => serialListeners.push(cb),
+} } });
+globalThis.alert = () => {};
+
+const A_TAP = [{ actionType: 1, value: KP + 4 }, { actionType: 2, value: KP + 4 }];
+const B_TAP = [{ actionType: 1, value: KP + 5 }, { actionType: 2, value: KP + 5 }];
+
+const failures = [];
+let scenario = '';
+let checks = 0;
+function check(what, ok, detail = '') {
+  checks++;
+  if (VERBOSE) console.log(`  ${ok ? 'ok  ' : 'FAIL'} ${scenario}: ${what}`);
+  if (!ok) failures.push(`${scenario}: ${what}${detail ? ` -- ${detail}` : ''}`);
+}
+
+const server = await createServer({ root: ROOT, configFile: false, logLevel: 'silent', server: { middlewareMode: true, hmr: false, ws: false }, appType: 'custom', optimizeDeps: { noDiscovery: true } });
+
+async function run(name, body) {
+  scenario = name;
+  serialListeners.length = 0;
+  server.moduleGraph.invalidateAll(); // a fresh editor per scenario
+  const usb = await server.ssrLoadModule('/src/services/usbService.ts');
+  const audit = await server.ssrLoadModule('/src/services/configAudit.ts');
+  const kb = new FakeKeyboard();
+  kb.macros = { m_dyn_0: { name: 'hello', steps: A_TAP }, m_dyn_1: { name: 'other', steps: B_TAP } };
+  kb.combos = [
+    kb.combo('scroll', [17, 18], 'Momentary Layer', 5),
+    kb.combo('say hello', [0, 1], 'm_dyn_0'),
+    kb.combo('click', [18, 19], 'Mouse Key Press', 4),
+  ];
+  currentPort = kb;
+  const ctx = {
+    usb, audit, kb,
+    connect: async () => { if (!(await usb.connectUsb())) throw new Error('fake port did not open'); },
+    // What the editor holds after connecting and pressing Read.
+    read: async () => {
+      const r = await usb.readKeymap();
+      const macros = await usb.readMacrosFromDevice();
+      const combos = await usb.getCombosFromDevice();
+      return {
+        layers: r.layers.map(l => ({ index: l.id, name: l.name, ledColor: '#000000', isProtected: false, keys: Object.entries(l.bindings).map(([id, binding]) => ({ id, binding })) })),
+        macros, combos,
+      };
+    },
+    key: (project, pos) => project.layers[0].keys[pos],
+    replug: async change => { await kb.unplug(); change?.(); await ctx.connect(); },
+  };
+  try { await body(ctx); } catch (e) { check('ran to the end', false, e.stack?.split('\n').slice(0, 3).join(' ')); }
+  try { await usb.disconnectUsb(); } catch { /* already gone */ }
+}
+const comboList = kb => kb.combos.map(c => `${c.name}=${c.beh}(${c.param1})`).join(', ');
+const comboOf = (kb, name) => kb.combos.filter(c => c.name === name);
+
+try {
+  await run('combo-only macro, firmware update', async ({ usb, kb, connect, read, replug }) => {
+    await connect();
+    const p = await read();
+    await replug(() => kb.updateFirmware());
+    p.combos[1].timeoutMs = 80;
+    const r = await usb.writeCombosToDevice(p.combos);
+    check('write reports success', r.ok);
+    check('the combo still runs its macro', comboOf(kb, 'say hello')[0]?.beh === 'm_dyn_0', comboList(kb));
+    check('the edit landed', comboOf(kb, 'say hello')[0]?.timeoutMs === 80);
+    check('no combo was lost or duplicated', kb.combos.length === 3, comboList(kb));
+  });
+
+  await run('combo-only macro, settings reset', async ({ usb, kb, connect, read, replug }) => {
+    await connect();
+    const p = await read();
+    await replug(() => kb.settingsReset());
+    const ensured = await usb.ensureMacrosOnDevice(p.macros, ['hello']);
+    check('the wiped macro is written again', ensured.failed.length === 0 && Object.values(kb.macros).some(m => m.name === 'hello' && m.steps.length === 2), JSON.stringify({ ensured, macros: kb.macros }));
+    const r = await usb.writeCombosToDevice(p.combos);
+    const slot = Object.entries(kb.macros).find(([, m]) => m.name === 'hello')?.[0];
+    check('the combo runs the slot the macro is in', r.ok && comboOf(kb, 'say hello')[0]?.beh === slot, comboList(kb));
+  });
+
+  await run('free macro slots after a firmware update', async ({ usb, kb, connect, read, replug }) => {
+    await connect();
+    await read();
+    await replug(() => kb.updateFirmware());
+    const slot = await usb.claimFreeMacroSlot();
+    check('the claimed slot is really free', kb.nameOf(slot) === 'm_dyn_2', `claimed ${slot} = ${kb.nameOf(slot)}`);
+  });
+
+  await run('delete and write one macro after a firmware update', async ({ usb, kb, connect, read, replug }) => {
+    await connect();
+    const p = await read();
+    const macro = name => p.macros.find(m => m.name === name);
+    await replug(() => kb.updateFirmware());
+    check('finds a macro in its own slot', kb.nameOf(await usb.findMacroSlot(macro('other'), p.macros)) === 'm_dyn_1');
+    const renamed = { ...macro('other'), name: 'renamed' };
+    check('finds a macro renamed in the editor', kb.nameOf(await usb.findMacroSlot(renamed, [macro('hello'), renamed])) === 'm_dyn_1');
+    const moved = { ...macro('other'), name: 'lost', deviceSlot: 'm_dyn_0' };
+    check('does not take a slot that holds another macro', await usb.findMacroSlot(moved, [...p.macros, moved]) === null);
+    kb.fail.add('setMacro');
+    check('a refused delete is reported', !(await usb.deleteMacroFromDevice(macro('other'), p.macros)));
+    kb.fail.clear();
+    check('delete reports success', await usb.deleteMacroFromDevice(macro('other'), p.macros));
+    check('only that macro is gone', kb.macros.m_dyn_1.steps.length === 0 && kb.macros.m_dyn_0.steps.length === 2, JSON.stringify(kb.macros));
+    await replug(() => { kb.updateFirmware(); kb.fail.add('listAllMacros'); });
+    check('nothing is deleted when the slots cannot be read', !(await usb.deleteMacroFromDevice(macro('hello'), p.macros)) && kb.macros.m_dyn_0.steps.length === 2);
+  });
+
+  await run('macro table read fails after reconnect', async ({ usb, kb, connect, read, replug }) => {
+    await connect();
+    const p = await read();
+    await replug(() => { kb.updateFirmware(); kb.fail.add('getMacroData'); });
+    const before = JSON.stringify(kb.macros);
+    const ensured = await usb.ensureMacrosOnDevice(p.macros, ['hello']);
+    check('says the macro is not usable', ensured.failed.includes('hello'), JSON.stringify(ensured));
+    const r = await usb.writeCombosToDevice(p.combos);
+    check('combo write is not a success', !r.ok);
+    check('macros and combos are untouched', JSON.stringify(kb.macros) === before && comboOf(kb, 'say hello')[0]?.beh === 'm_dyn_0' && kb.combos.length === 3, comboList(kb));
+    kb.fail.clear();
+    check('works once the device answers again', (await usb.writeCombosToDevice(p.combos)).ok && kb.combos.length === 3, comboList(kb));
+  });
+
+  for (const [what, change] of [['firmware update', kb => kb.updateFirmware()], ['settings reset', kb => kb.settingsReset()]]) {
+    await run(`custom hold-taps, ${what}`, async ({ usb, kb, connect, read, replug, key }) => {
+      await connect();
+      const p = await read();
+      await replug(() => change(kb));
+      const r = await usb.writeKeymapToDevice(p.layers, new Set(['0:R10', '0:L20', '0:L00']));
+      check('write reports success', r.ok, JSON.stringify(r));
+      check('J is still lt6_j', kb.keys[J].beh === 'lt6_j' && kb.keys[J].param1 === 6, JSON.stringify(kb.keys[J]));
+      check('Z is still mt_shift_z', kb.keys[Z].beh === 'mt_shift_z', JSON.stringify(kb.keys[Z]));
+      check('a plain key is still a key press', kb.keys[0].beh === 'Key Press' && kb.keys[0].param1 === KP + 4, JSON.stringify(kb.keys[0]));
+      const again = await read();
+      check('a Read shows the same keys', key(again, J).binding.type === 'layer-tap' && key(again, J).binding.tapLabel === 'J' && key(again, 0).binding.label === 'A', JSON.stringify(key(again, J).binding));
+    });
+  }
+
+  await run('keys saved before behavior names were kept', async ({ usb, kb, connect, read, replug }) => {
+    await connect();
+    const p = await read();
+    for (const k of p.layers[0].keys) delete k.binding.behaviorName;
+    await replug(() => { kb.names.unshift('Sticky Key', 'Key Repeat', 'Caps Word'); });
+    const r = await usb.writeKeymapToDevice(p.layers, new Set(['0:R10', '0:L20']));
+    check('J keeps the hold-tap the device has', r.ok && kb.keys[J].beh === 'lt6_j', JSON.stringify(kb.keys[J]));
+    check('Z keeps the hold-tap the device has', kb.keys[Z].beh === 'mt_shift_z', JSON.stringify(kb.keys[Z]));
+  });
+
+  await run('hold-tap missing from the new firmware', async ({ usb, kb, connect, read, replug }) => {
+    await connect();
+    const p = await read();
+    await replug(() => { kb.updateFirmware({ drop: 'lt6_j' }); kb.keys[J] = { beh: 'Key Press', param1: KP + 0x0D, param2: 0 }; });
+    const r = await usb.writeKeymapToDevice(p.layers, new Set(['0:R10']));
+    check('refused instead of downgraded', !r.ok && r.failedKeys.includes('0:R10') && kb.keys[J].beh === 'Key Press', JSON.stringify({ r, j: kb.keys[J] }));
+  });
+
+  await run('compare with the device', async ({ usb, kb, connect, read, replug }) => {
+    await connect();
+    const p = await read();
+    await replug(() => kb.updateFirmware());
+    check('renumbering alone is no difference', (await usb.findUnsyncedKeys(p.layers, new Set()))?.keys.length === 0);
+    kb.keys[J] = { beh: 'Layer-Tap', param1: 6, param2: KP + 0x0D };
+    const diff = await usb.findUnsyncedKeys(p.layers, new Set());
+    check('J downgraded on the device is reported', diff?.keys.map(k => k.rawKey).join() === '0:R10', JSON.stringify(diff?.keys));
+  });
+
+  for (const first of [true, false]) {
+    await run(`behavior list keeps failing, ${first ? 'first connection' : 'after reconnect'}`, async ({ usb, kb, connect, read, replug }) => {
+      await connect();
+      const p = await read();
+      if (first) {
+        // A fresh editor with the keymap it had saved.
+        await usb.disconnectUsb();
+        server.moduleGraph.invalidateAll();
+        usb = await server.ssrLoadModule('/src/services/usbService.ts');
+        kb.updateFirmware();
+        kb.fail.add('listAllBehaviors');
+        await usb.connectUsb();
+      } else {
+        await replug(() => { kb.updateFirmware(); kb.fail.add('listAllBehaviors'); });
+      }
+      const combosBefore = JSON.stringify(kb.combos), keysBefore = JSON.stringify(kb.keys);
+      const k = await usb.writeKeymapToDevice(p.layers, new Set(['0:R10']));
+      const c = await usb.writeCombosToDevice(p.combos);
+      check('neither write is a success', !k.ok && !c.ok, JSON.stringify({ k: k.ok, c: c.ok }));
+      check('combos on the device are untouched', JSON.stringify(kb.combos) === combosBefore, comboList(kb));
+      check('keys on the device are untouched', JSON.stringify(kb.keys) === keysBefore, JSON.stringify(kb.keys[J]));
+      check('a Read fails instead of showing wrong keys', (await usb.readKeymap()) === null);
+      kb.fail.clear();
+      check('works once the device answers again', (await usb.writeCombosToDevice(p.combos)).ok && JSON.stringify(kb.combos) === combosBefore, comboList(kb));
+      await usb.disconnectUsb();
+    });
+  }
+
+  await run('unplugged while the names are being read', async ({ usb, kb, connect, read, replug }) => {
+    await connect();
+    const p = await read();
+    await replug();
+    const cut = usb.writeKeymapToDevice(p.layers, new Set(['0:R10']));
+    for (let i = 0; i < 100 && kb.log.at(-1) !== 'getBehaviorDetails'; i++) await tick(0);
+    await replug(() => kb.updateFirmware());
+    check('the interrupted write is not a success', !(await cut).ok);
+    const r = await usb.writeKeymapToDevice(p.layers, new Set(['0:R10']));
+    check('the next write uses the new ids', r.ok && kb.keys[J].beh === 'lt6_j', JSON.stringify(kb.keys[J]));
+  });
+
+  await run('one combo cannot be converted', async ({ usb, kb, connect, read }) => {
+    await connect();
+    const p = await read();
+    p.combos[1].binding = { type: 'basic', keyCode: '&gone', label: '&gone' };
+    p.combos[2].timeoutMs = 90;
+    p.combos.push({ ...p.combos[2], id: 'new', name: 'new one', keyPositions: ['L03', 'L04'] });
+    const r = await usb.writeCombosToDevice(p.combos);
+    check('not a success', !r.ok);
+    check('names the combo', r.skipped?.join() === 'say hello', JSON.stringify(r.skipped));
+    check('its combo on the device is kept', comboOf(kb, 'say hello')[0]?.beh === 'm_dyn_0', comboList(kb));
+    check('the others are written once each', comboOf(kb, 'scroll').length === 1 && comboOf(kb, 'click').length === 1 && comboOf(kb, 'click')[0].timeoutMs === 90 && comboOf(kb, 'new one').length === 1 && kb.combos.length === 4, comboList(kb));
+    check('read-back matches what was intended', (await usb.verifyDeviceState({}, r.expected)).ok);
+  });
+
+  await run('unconvertible combo while others moved', async ({ usb, kb, connect, read }) => {
+    await connect();
+    const p = await read();
+    // "scroll" deleted in the editor, so every index is off by one.
+    p.combos.shift();
+    p.combos[0].binding = { type: 'basic', keyCode: '&gone', label: '&gone' };
+    await usb.writeCombosToDevice(p.combos);
+    check('nothing on the device is lost', ['scroll', 'say hello', 'click'].every(n => comboOf(kb, n).length === 1) && kb.combos.length === 3, comboList(kb));
+  });
+
+  await run('deleting a combo still works', async ({ usb, kb, connect, read }) => {
+    await connect();
+    const p = await read();
+    p.combos.splice(1, 1);
+    const r = await usb.writeCombosToDevice(p.combos);
+    check('removed on the device', r.ok && kb.combos.map(c => c.name).join() === 'scroll,click', comboList(kb));
+  });
+
+  await run('US/JIS switch and audit across a reconnect', async ({ usb, audit, kb, connect, read }) => {
+    await connect();
+    const p = await read();
+    const project = { layers: p.layers, combos: p.combos, macros: p.macros };
+    const relabelled = () => { usb.setKeyboardLayout('jis'); const l = usb.relabelBindings(p.layers)[0].keys[1].binding.label; usb.setKeyboardLayout('us'); return l; };
+    await kb.unplug();
+    check('labels switch while unplugged', relabelled() === '@', relabelled());
+    kb.updateFirmware();
+    await connect();
+    check('labels switch right after reconnecting', relabelled() === '@', relabelled());
+    const findings = await audit.runConfigAudit(project);
+    check('audit has no false findings', findings.filter(f => !f.message.includes('mt_shift」')).length === 0, JSON.stringify(findings));
+    check('audit still looks at the keys', findings.some(f => f.message.includes('mt_shift」')), JSON.stringify(findings));
+    check('labels switch once the new ids are known', relabelled() === '@', relabelled());
+  });
+} finally {
+  await server.close();
+}
+
+if (failures.length) {
+  console.error(`check-reconnect: ${failures.length} of ${checks} checks failed`);
+  for (const f of failures) console.error('  ' + f);
+  process.exit(1);
+}
+console.log(`check-reconnect: OK (${checks} checks)`);

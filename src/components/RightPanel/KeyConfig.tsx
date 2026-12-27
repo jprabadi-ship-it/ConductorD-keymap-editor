@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { KeymapStore } from '../../store/useKeymapStore';
 import { BindingType, Modifier } from '../../types';
 import { KEY_CATEGORIES, searchKeyCodes } from '../../data/keycodes';
-import { isConnected, isSameKeyPress, listCustomHoldTapBehaviors } from '../../services/usbService';
+import { CUSTOM_HOLDTAP_RE, getBehaviorDisplayName, isConnected, isSameKeyPress, listCustomHoldTapBehaviors } from '../../services/usbService';
 
 interface Props {
   store: KeymapStore;
@@ -54,6 +54,15 @@ export function KeyConfig({ store, connected }: Props) {
   }
 
   const binding = key.binding;
+  // By name: the stored id is stale once the device has renumbered them.
+  const holdTapName = binding.behaviorName ??
+    (binding.behaviorId === undefined ? undefined : getBehaviorDisplayName(binding.behaviorId));
+  const holdTapKind = binding.type === 'layer-tap' ? 'lt' : 'mt';
+  const holdTapChoices = customHoldTaps?.filter(c => c.kind === holdTapKind) ?? [];
+  // Write refuses such a key, so the choice has to stay reachable.
+  const missingHoldTap = customHoldTaps !== null && holdTapName !== undefined &&
+    CUSTOM_HOLDTAP_RE.test(holdTapName) && holdTapName.toLowerCase().startsWith(holdTapKind) &&
+    !holdTapChoices.some(c => c.name === holdTapName) ? holdTapName : null;
 
   const updateBinding = (updates: Partial<typeof binding>) => {
     store.updateKeyBinding(store.selectedLayerIndex, key.id, { ...binding, ...updates });
@@ -87,22 +96,23 @@ export function KeyConfig({ store, connected }: Props) {
         </div>
       </div>
 
-      {(binding.type === 'mod-tap' || binding.type === 'layer-tap') && customHoldTaps && customHoldTaps.some(c => c.kind === (binding.type === 'layer-tap' ? 'lt' : 'mt')) && (
+      {(binding.type === 'mod-tap' || binding.type === 'layer-tap') && (holdTapChoices.length > 0 || missingHoldTap) && (
         <div className="config-section">
           <div className="config-label">カスタムbehavior</div>
           <div className="config-description">
             このキーが実際に使うbehaviorを選びます。選ばないと標準のLayer-Tap/Mod-Tapになり、Write時にカスタムbehaviorが失われます。
+            {missingHoldTap && ` このキーの「${missingHoldTap}」は接続中のファームウェアにありません。選び直すまで、このキーは書き込めません。`}
           </div>
           <div className="type-grid">
             <button
-              className={`type-btn ${binding.behaviorId === undefined ? 'selected' : ''}`}
-              onClick={() => updateBinding({ behaviorId: undefined })}
+              className={`type-btn ${missingHoldTap || holdTapChoices.some(c => c.name === holdTapName) ? '' : 'selected'}`}
+              onClick={() => updateBinding({ behaviorId: undefined, behaviorName: undefined })}
             >標準(&amp;{binding.type === 'layer-tap' ? 'lt' : 'mt'})</button>
-            {customHoldTaps.filter(c => c.kind === (binding.type === 'layer-tap' ? 'lt' : 'mt')).map(c => (
+            {holdTapChoices.map(c => (
               <button
                 key={c.id}
-                className={`type-btn ${binding.behaviorId === c.id ? 'selected' : ''}`}
-                onClick={() => updateBinding({ behaviorId: c.id })}
+                className={`type-btn ${c.name === holdTapName ? 'selected' : ''}`}
+                onClick={() => updateBinding({ behaviorId: c.id, behaviorName: c.name })}
               >{c.name}</button>
             ))}
           </div>
