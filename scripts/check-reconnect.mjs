@@ -674,6 +674,28 @@ try {
     check('a single slot is not written to USB instead', cpis(kb) === '0,0,0,0,0,0,0,0,0,0' && !r1.ok && r1.skippedSlots.join() === '7', `${cpis(kb)} ${JSON.stringify(r1)}`);
   });
 
+  // The Trackball tab: what it reads and writes goes to the output in use.
+  for (const osProfile of [true, false]) {
+    await run(`trackball tab, choosing an output${osProfile ? '' : ', no OS profile'}`, async ({ usb, kb, connect }) => {
+      kb.osProfile = osProfile;
+      kb.btConnected = new Set([1]);
+      kb.slot = kb.usbSlot = 2;
+      kb.btProfile = 3;
+      await connect();
+      const on = () => `${kb.slot} ${kb.usbSlot} ${kb.btProfile}`;
+      check('knows the output in use', await usb.getActiveOutput() === 2 && usb.activeOutputOf(await usb.getOsConfig(), await usb.getGestureConfig()) === 2);
+      check('a Bluetooth host that is away is refused', await usb.selectOutput(9) === false);
+      check('and everything is back', on() === '2 2 3', on());
+      check('a connected one is selected', await usb.selectOutput(6) && kb.slot === 6, on());
+      check('from Bluetooth too, a refusal goes back', await usb.selectOutput(7) === false && on() === '6 2 1', on());
+      check('and USB can be selected again', await usb.selectOutput(4) && kb.slot === 4, on());
+      kb.log = [];
+      check('nothing is switched for the output in use', await usb.selectOutput(4) && switches(kb) === 0);
+      kb.fail = new Set(['getOsConfig', 'getGestureConfig']);
+      check('nor when the output in use is unknown', await usb.selectOutput(1) === false && switches(kb) === 0 && kb.slot === 4, on());
+    });
+  }
+
   await run('gesture backup made before names were kept', async ({ usb, kb, connect, replug }) => {
     kb.gestures = { ...GESTURES };
     kb.gesturesEnabled = true;

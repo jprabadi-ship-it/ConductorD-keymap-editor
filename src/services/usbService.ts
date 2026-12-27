@@ -2104,21 +2104,21 @@ const setActiveOutput = (endpoint: number): Promise<boolean> => endpoint < USB_S
 // profile (the dongle) answers getOsConfig with zeros instead of an error: no
 // endpoints means no answer, not "USB 0".
 type EndpointReport = { endpointCount?: number; activeEndpoint?: number } | null | undefined;
-const activeOutputOf = (...reports: EndpointReport[]): number | undefined =>
+export const activeOutputOf = (...reports: EndpointReport[]): number | undefined =>
   reports.find(r => (r?.endpointCount ?? 0) > 0)?.activeEndpoint;
 
-const getActiveOutput = async (): Promise<number | undefined> =>
+export const getActiveOutput = async (): Promise<number | undefined> =>
   activeOutputOf(await getOsConfig()) ?? activeOutputOf(await getGestureConfig());
 
 // The output in use, plus the slot each of USB and Bluetooth has selected: the
 // one not in use is remembered by the device too, and a scan moves both.
 interface OutputSelection { active?: number; usb?: number; bt?: number }
-const getOutputSelection = async (): Promise<OutputSelection> => ({
+export const getOutputSelection = async (): Promise<OutputSelection> => ({
   active: await getActiveOutput(),
   usb: (await getUsbSlots())?.activeIndex,
   bt: (await getBleProfiles())?.activeIndex,
 });
-async function restoreOutputSelection({ active, usb, bt }: OutputSelection): Promise<boolean> {
+export async function restoreOutputSelection({ active, usb, bt }: OutputSelection): Promise<boolean> {
   if (active === undefined) {
     debugLog('ERR', 'USB', 'Could not determine the original active output; left on the last one used. Check the active USB slot / BLE profile on the device.');
     return false;
@@ -2136,11 +2136,22 @@ async function restoreOutputSelection({ active, usb, bt }: OutputSelection): Pro
 // Bluetooth profile whose host is not connected succeeds, but the keyboard
 // stays on USB: without this check its values would be another output's, and a
 // restore would overwrite that one.
-async function reachOutput(endpoint: number): Promise<boolean> {
+export async function reachOutput(endpoint: number): Promise<boolean> {
   if (!(await setActiveOutput(endpoint))) return false;
   const actual = await getActiveOutput();
   if (actual === endpoint) return true;
   debugLog('WRN', 'USB', `Output ${endpointLabel(endpoint)} is not available (not connected?): its trackball settings are skipped`);
+  return false;
+}
+
+// Moves to an output and stays there, or puts everything back and says false.
+export async function selectOutput(endpoint: number): Promise<boolean> {
+  const original = await getOutputSelection();
+  if (original.active === endpoint) return true;
+  // Neither the move nor the way back could be checked.
+  if (original.active === undefined) return false;
+  if (await reachOutput(endpoint)) return true;
+  await restoreOutputSelection(original);
   return false;
 }
 

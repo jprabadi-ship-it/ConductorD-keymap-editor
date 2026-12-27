@@ -1,10 +1,10 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { KeymapStore } from '../../store/useKeymapStore';
-import { isConnected, isUnlocked, requestUnlock, setSensitivity, setAutoLayer, setPrecisionScale, setSpeedScale, setAccel, getSensitivity, getAutoLayer, getPrecisionScale, getSpeedScale, getAccel, getInertia, setInertia, getDragScale, setDragScale, saveChanges as savePointingChanges, getBleProfiles, getUsbSlots, setActiveBleProfile, setActiveUsbSlot, getOsConfig, getGestureConfig, unlockFailureMessage } from '../../services/usbService';
+import { isConnected, isUnlocked, requestUnlock, setSensitivity, setAutoLayer, setPrecisionScale, setSpeedScale, setAccel, getSensitivity, getAutoLayer, getPrecisionScale, getSpeedScale, getAccel, getInertia, setInertia, getDragScale, setDragScale, saveChanges as savePointingChanges, getBleProfiles, getUsbSlots, getOsConfig, getGestureConfig, activeOutputOf, getActiveOutput, getOutputSelection, reachOutput, restoreOutputSelection, selectOutput, unlockFailureMessage } from '../../services/usbService';
 import { KEY_CATEGORIES, KEYCODES, searchKeyCodes } from '../../data/keycodes';
 import { debugLog } from '../DebugConsole';
 import { KEYBOARD_LAYOUT, keyIdsToPositions, positionsToKeyIds } from '../../data/layout';
-import { buildDeviceEntries } from '../../data/devices';
+import { buildDeviceEntries, endpointLabel, USB_SLOT_COUNT } from '../../data/devices';
 
 interface Props {
   store: KeymapStore;
@@ -16,6 +16,8 @@ type SlotSummary = {
   endpointIndex: number;
   label: string;
   detail: string;
+  /** The device could not be moved to this output, so nothing was read. */
+  unavailable?: boolean;
   cpi?: number;
   precision?: string;
   speed?: string;
@@ -129,16 +131,24 @@ export function TrackballConfig({ store, connected }: Props) {
   // and left `loaded` already false (clearing it again changed nothing).
   const [reloadTick, setReloadTick] = useState(0);
   const [slotEntries, setSlotEntries] = useState<ReturnType<typeof buildDeviceEntries>>([]);
-  const [selectedEndpoint, setSelectedEndpoint] = useState(0);
-  // Kept in sync with selectedEndpoint via effect below so reloadSlotSummaries
-  // always reads the latest value even if it's invoked from a stale closure
-  // (e.g. captured by an effect before a state update has flushed).
+  // The output whose values are on screen; undefined when the device does not
+  // say which one it is using.
+  const [selectedEndpoint, setSelectedEndpoint] = useState<number | undefined>(undefined);
+  const [outputNotice, setOutputNotice] = useState<string | null>(null);
+  // Kept in sync with selectedEndpoint via effect below so the write handlers
+  // always read the latest value, even from a stale closure.
   const selectedEndpointRef = useRef(selectedEndpoint);
   useEffect(() => { selectedEndpointRef.current = selectedEndpoint; }, [selectedEndpoint]);
+  // When isOnShownOutput last said yes: a slider sends on every step, and asking
+  // once a second is enough for it.
+  const outputCheckedAtRef = useRef(0);
   const [profileTargetLabel, setProfileTargetLabel] = useState<string>('現在の出力先');
   const [loadingSlot, setLoadingSlot] = useState(false);
   const [slotSummaries, setSlotSummaries] = useState<SlotSummary[]>([]);
   const [loadingSummary, setLoadingSummary] = useState(false);
+  // The device is being moved between outputs: nothing may be written meanwhile.
+  const switchingRef = useRef(false);
+  useEffect(() => { switchingRef.current = loadingSlot || loadingSummary; }, [loadingSlot, loadingSummary]);
   const [trackballTab, setTrackballTab] = useState<'aml' | 'gesture' | 'cursor' | 'inertia'>('aml');
 
   const formatEntryLabel = useCallback((entry: ReturnType<typeof buildDeviceEntries>[number], bleProfiles?: Awaited<ReturnType<typeof getBleProfiles>>, usbSlots?: Awaited<ReturnType<typeof getUsbSlots>>) => {
@@ -150,9 +160,12 @@ export function TrackballConfig({ store, connected }: Props) {
     return renamed ? `${entry.label} - ${renamed}` : entry.label;
   }, []);
 
-  const loadSlotPointingSettings = useCallback(async (endpointIndex: number, options?: { preserveDeviceSelection?: boolean }) => {
+  // Without an endpoint: the output in use, and nothing is switched.
+  const loadSlotPointingSettings = useCallback(async (endpointIndex?: number) => {
     if (!isConnected()) return;
     setLoadingSlot(true);
+    setOutputNotice(null);
+    outputCheckedAtRef.current = 0;
     const [bleProfiles, usbSlots, osConfig, gestureConfig] = await Promise.all([
       getBleProfiles(),
       getUsbSlots(),
@@ -175,19 +188,18 @@ export function TrackballConfig({ store, connected }: Props) {
     const entries = buildDeviceEntries(bluetoothProfiles as any, usbSlots.activeIndex);
     setSlotEntries(entries);
 
-    const entry = entries.find(item => item.endpointIndex === endpointIndex) ?? entries[0];
-    if (!entry) {
+    // Selecting a Bluetooth profile without its host succeeds but leaves the
+    // keyboard on USB. The values on screen stay those of the previous output.
+    if (endpointIndex !== undefined && !(await selectOutput(endpointIndex))) {
+      const label = endpointLabel(endpointIndex);
+      setOutputNotice(endpointIndex < USB_SLOT_COUNT
+        ? `${label} に切り替えられませんでした。表示と保存先は前のままです。`
+        : `${label} はつながっていません。相手の機器とつないでから選んでください。表示と保存先は前のままです。`);
       setLoadingSlot(false);
       return;
     }
-
-    if (!options?.preserveDeviceSelection) {
-      if (entry.usbSlot !== undefined) {
-        await setActiveUsbSlot(entry.usbSlot);
-      } else if (entry.btIndex !== undefined) {
-        await setActiveBleProfile(entry.btIndex);
-      }
-    }
+    const shownEndpoint = endpointIndex ?? activeOutputOf(osConfig, gestureConfig);
+    const entry = entries.find(item => item.endpointIndex === shownEndpoint);
 
     const [sens, aml, prec, speed, acc, inertia, dragScale] = await Promise.all([
       getSensitivity(),
@@ -234,13 +246,12 @@ export function TrackballConfig({ store, connected }: Props) {
       if (dragScale.denominator > 0) setDragScaleDen(dragScale.denominator);
     }
 
-    setSelectedEndpoint(entry.endpointIndex);
-    setProfileTargetLabel(formatEntryLabel(entry, bleProfiles, usbSlots));
+    setSelectedEndpoint(shownEndpoint);
+    setProfileTargetLabel(entry ? formatEntryLabel(entry, bleProfiles, usbSlots) : '現在の出力先');
     setLoaded(true);
     setLoadingSlot(false);
 
-    const activeEndpoint = osConfig?.activeEndpoint ?? gestureConfig?.activeEndpoint ?? entry.endpointIndex;
-    debugLog('INF', 'Trackball', `Loaded slot ${entry.label} (device active endpoint ${activeEndpoint})`);
+    debugLog('INF', 'Trackball', `Loaded slot ${entry?.label ?? `unknown (device active endpoint ${shownEndpoint})`}`);
   }, [formatEntryLabel, setAmlExcluded]);
 
   const reloadSlotSummaries = useCallback(async () => {
@@ -249,13 +260,14 @@ export function TrackballConfig({ store, connected }: Props) {
       return;
     }
     setLoadingSummary(true);
-    const [bleProfiles, usbSlots, osConfig, gestureConfig] = await Promise.all([
+    setOutputNotice(null);
+    const [bleProfiles, usbSlots, original] = await Promise.all([
       getBleProfiles(),
       getUsbSlots(),
-      getOsConfig(),
-      getGestureConfig(),
+      getOutputSelection(),
     ]);
-    if (!bleProfiles || !usbSlots) {
+    if (!bleProfiles || !usbSlots || original.active === undefined) {
+      setOutputNotice('実機の今の出力先を確認できないため、比較を中止しました。');
       setLoadingSummary(false);
       return;
     }
@@ -270,17 +282,14 @@ export function TrackballConfig({ store, connected }: Props) {
     const entries = buildDeviceEntries(bluetoothProfiles as any, usbSlots.activeIndex);
     setSlotEntries(entries);
 
-    const originalEndpoint = selectedEndpointRef.current ?? osConfig?.activeEndpoint ?? gestureConfig?.activeEndpoint;
     const summaries: SlotSummary[] = [];
     for (const entry of entries) {
-      const selected = entry.usbSlot !== undefined
-        ? await setActiveUsbSlot(entry.usbSlot)
-        : await setActiveBleProfile(entry.btIndex ?? 0);
-      if (!selected) {
+      if (!(await reachOutput(entry.endpointIndex))) {
         summaries.push({
           endpointIndex: entry.endpointIndex,
           label: entry.label,
           detail: formatEntryLabel(entry, bleProfiles, usbSlots),
+          unavailable: true,
         });
         continue;
       }
@@ -305,24 +314,13 @@ export function TrackballConfig({ store, connected }: Props) {
       });
     }
 
-    if (originalEndpoint === undefined) {
-      debugLog('ERR', 'Trackball', '元の active output を特定できなかったため復元をスキップしました。現在の出力先を確認してください。');
-    } else {
-      const restoreEntry = entries.find(entry => entry.endpointIndex === originalEndpoint);
-      if (restoreEntry?.usbSlot !== undefined) {
-        await setActiveUsbSlot(restoreEntry.usbSlot);
-      } else if (restoreEntry?.btIndex !== undefined) {
-        await setActiveBleProfile(restoreEntry.btIndex);
-      } else {
-        debugLog('ERR', 'Trackball', '元の active output に一致するスロットが見つからず復元をスキップしました。');
-      }
-    }
+    await restoreOutputSelection(original);
     setSlotSummaries(summaries);
     setLoadingSummary(false);
   }, [formatEntryLabel]);
 
   // Load settings from device on mount if connected. This only reads the
-  // currently active slot (preserveDeviceSelection: true) — it must NOT
+  // currently active slot (no endpoint given) — it must NOT
   // trigger reloadSlotSummaries here, since that cycles the device through
   // every USB slot / BLE profile (real transport switches, secured RPCs) and
   // opening this tab should never have that side effect on its own. The
@@ -340,11 +338,7 @@ export function TrackballConfig({ store, connected }: Props) {
 
   useEffect(() => {
     if (!connected || !isConnected() || loaded) return;
-    (async () => {
-      const [osConfig, gestureConfig] = await Promise.all([getOsConfig(), getGestureConfig()]);
-      const initialEndpoint = osConfig?.activeEndpoint ?? gestureConfig?.activeEndpoint ?? 0;
-      await loadSlotPointingSettings(initialEndpoint, { preserveDeviceSelection: true });
-    })();
+    loadSlotPointingSettings();
   }, [connected, loaded, reloadTick, loadSlotPointingSettings]);
 
   // Header "⟳ Reset" bumps trackballResetTick — bring mouse acceleration back to its default (弱)
@@ -356,6 +350,20 @@ export function TrackballConfig({ store, connected }: Props) {
     debugLog('INF', 'Trackball', 'Mouse acceleration reset to default (弱)');
   }, [trackballResetTick]);
 
+  // Trackball writes land on whatever output the device is using, which can
+  // change under us (switched on the keyboard, a Bluetooth host gone): check it
+  // is still the one on screen before each write.
+  const isOnShownOutput = useCallback(async () => {
+    if (switchingRef.current) {
+      setOutputNotice('出力先を切り替えて読み込んでいる間は書き込みません。終わってからもう一度操作してください。');
+      return false;
+    }
+    const shown = selectedEndpointRef.current;
+    if (await getActiveOutput() === shown) return true;
+    setOutputNotice(`実機の出力先が${shown === undefined ? '表示中のもの' : ` ${endpointLabel(shown)} `}から変わったか、確認できないため、書き込みませんでした。`);
+    return false;
+  }, []);
+
   // Realtime send helper (with unlock check)
   const sendIfRealtime = useCallback(async (fn: () => Promise<any>) => {
     if (!realtimePreview || !isConnected()) return;
@@ -366,12 +374,16 @@ export function TrackballConfig({ store, connected }: Props) {
         return;
       }
     }
+    if (switchingRef.current || Date.now() - outputCheckedAtRef.current > 1000) {
+      if (!(await isOnShownOutput())) return;
+      outputCheckedAtRef.current = Date.now();
+    }
     try {
       await fn();
     } catch (e: any) {
       debugLog('ERR', 'Trackball', `Realtime send failed: ${e.message}`);
     }
-  }, [realtimePreview]);
+  }, [realtimePreview, isOnShownOutput]);
 
   const handleCpiChange = (val: number) => {
     setCpi(val);
@@ -412,6 +424,7 @@ export function TrackballConfig({ store, connected }: Props) {
       debugLog('WRN', 'Trackball', 'Device locked. Press studio_unlock combo.');
       return;
     }
+    if (!(await isOnShownOutput())) return;
     await setInertia(enabled, decay, startSpeed);
   };
 
@@ -421,11 +434,23 @@ export function TrackballConfig({ store, connected }: Props) {
       debugLog('WRN', 'Trackball', 'Device locked. Press studio_unlock combo.');
       return;
     }
+    if (!(await isOnShownOutput())) return;
     await setDragScale(enabled, num, den);
   };
 
   return (
     <div>
+      {outputNotice && (
+        <div role="alert" style={{
+          position: 'sticky', top: 0, zIndex: 5, display: 'flex', gap: 8, alignItems: 'center',
+          padding: '8px 10px', marginBottom: 8, borderRadius: 6, fontSize: 12,
+          border: '1px solid var(--warning)', background: 'var(--bg-secondary)', color: 'var(--warning)',
+        }}>
+          <span style={{ flex: 1 }}>{outputNotice}</span>
+          <button className="btn btn-outline" style={{ fontSize: 11 }} onClick={() => loadSlotPointingSettings()}>再読込</button>
+          <button className="btn btn-outline" style={{ fontSize: 11 }} onClick={() => setOutputNotice(null)}>閉じる</button>
+        </div>
+      )}
       <div className="config-section">
         <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'center' }}>
           <span style={{ fontSize: 12, fontWeight: 600 }}>設定対象</span>
@@ -439,13 +464,13 @@ export function TrackballConfig({ store, connected }: Props) {
             <button
               key={entry.endpointIndex}
               className={`preset-btn ${selectedEndpoint === entry.endpointIndex ? 'selected' : ''}`}
-              disabled={loadingSlot}
+              disabled={loadingSlot || loadingSummary}
               onClick={() => loadSlotPointingSettings(entry.endpointIndex)}
               style={{
                 minWidth: 68,
                 textAlign: 'left',
                 padding: '6px 8px',
-                opacity: loadingSlot ? 0.7 : 1,
+                opacity: loadingSlot || loadingSummary ? 0.7 : 1,
               }}
             >
               <div style={{ fontWeight: 600 }}>{entry.label}</div>
@@ -473,7 +498,7 @@ export function TrackballConfig({ store, connected }: Props) {
             <div style={{ fontSize: 12, fontWeight: 600 }}>各スロット比較</div>
             <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>違いがある値だけをざっと見比べられます。</div>
           </div>
-          <button className="btn btn-outline" style={{ fontSize: 11 }} onClick={() => reloadSlotSummaries()} disabled={loadingSummary}>
+          <button className="btn btn-outline" style={{ fontSize: 11 }} onClick={() => reloadSlotSummaries()} disabled={loadingSlot || loadingSummary}>
             {loadingSummary ? '更新中...' : '比較を更新'}
           </button>
         </div>
@@ -482,6 +507,7 @@ export function TrackballConfig({ store, connected }: Props) {
             <button
               key={summary.endpointIndex}
               className="btn btn-outline"
+              disabled={loadingSlot || loadingSummary}
               onClick={() => loadSlotPointingSettings(summary.endpointIndex)}
               style={{
                 display: 'grid',
@@ -496,7 +522,7 @@ export function TrackballConfig({ store, connected }: Props) {
             >
               <div>
                 <div style={{ fontSize: 12, fontWeight: 700 }}>{summary.label}</div>
-                <div style={{ fontSize: 9, color: 'var(--text-muted)' }}>{summary.detail.replace(`${summary.label} - `, '')}</div>
+                <div style={{ fontSize: 9, color: 'var(--text-muted)' }}>{summary.unavailable ? '未接続のため読めません' : summary.detail.replace(`${summary.label} - `, '')}</div>
               </div>
               <div style={{ fontSize: 11 }}><span style={{ color: 'var(--text-muted)' }}>CPI </span>{summary.cpi ?? '--'}</div>
               <div style={{ fontSize: 11 }}><span style={{ color: 'var(--text-muted)' }}>精密 </span>{summary.precision ?? '--'}</div>
@@ -901,6 +927,7 @@ export function TrackballConfig({ store, connected }: Props) {
             if (!isUnlocked() && !(await requestUnlock())) {
               alert(unlockFailureMessage()); return;
             }
+            if (!(await isOnShownOutput())) return;
             await setSensitivity(cpi, Math.round(scrollSensitivity * 100), 100, scrollDirection === 'inverted');
             await setPrecisionScale(Math.round(precisionSensitivity * 100), 100);
             await setSpeedScale(Math.round(speedSensitivity * 100), 100);
