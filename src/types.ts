@@ -134,6 +134,15 @@ export interface DeviceSettingsSnapshot {
     firmwareVersion?: string;
   };
   tappingTerm?: number;
+  // Timing tab's per-behavior overrides. Keyed by name: behavior ids are
+  // handed out by the device and can change. null = the firmware default (a
+  // restore clears any override); a missing field could not be read, so a
+  // restore leaves it alone. Absent in backups made before v0.38.80.
+  holdTaps?: {
+    name: string;
+    positions?: number[] | null;
+    flavor?: number | null;
+  }[];
   bluetoothProfiles?: {
     profiles: { name: string; connected?: boolean }[];
     activeIndex?: number;

@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect } from 'react';
 import { version } from '../../../package.json';
 import { KeymapStore } from '../../store/useKeymapStore';
-import { applyDeviceSettingsSnapshot, collectDeviceSettingsSnapshot, setKeyboardLayout } from '../../services/usbService';
+import { applyDeviceSettingsSnapshot, collectDeviceSettingsSnapshot, hasAllHoldTaps, setKeyboardLayout } from '../../services/usbService';
 import { listWriteBackups, loadWriteBackup } from '../../services/writeBackups';
 import { ConnectionPanel } from '../LeftPanel/ConnectionPanel';
 
@@ -152,6 +152,9 @@ export function Header({ store, showConsole, onToggleConsole, usbConnected, conn
         '全スロット分のトラックボール設定もバックアップするには、実機の出力先を一時的に順番に切り替えます（BLE接続の場合、切断されることがあります）。続行しますか？\n\n「キャンセル」を選ぶと、現在のスロットの設定のみバックアップします。'
       );
       data.deviceSettings = await collectDeviceSettingsSnapshot({ includeAllSlotProfiles });
+      if (!hasAllHoldTaps(data.deviceSettings)) {
+        alert('Timingタブの長押し設定の一部を実機から読み取れなかったため、このファイルには入っていません。Debug Consoleを確認してください。');
+      }
     }
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -204,6 +207,8 @@ export function Header({ store, showConsole, onToggleConsole, usbConnected, conn
           if (data.osLayout) setKeyboardLayout(data.osLayout);
           if (data.deviceSettings && usbConnected) {
             const ok = await applyDeviceSettingsSnapshot(data.deviceSettings);
+            // An open Timing tab would keep showing -- and could save -- the old values.
+            window.dispatchEvent(new Event('device-settings-imported'));
             if (!ok) alert('一部の実機設定を復元できませんでした。Debug Consoleを確認してください。');
           }
         }
@@ -231,6 +236,7 @@ export function Header({ store, showConsole, onToggleConsole, usbConnected, conn
             </div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
               {[
+                { v: '0.38.80.0', at: '2026-12-27 JST', changes: ['File > Export: デバイス設定のバックアップに、Timingタブの「位置限定ホールドタップ」と「Hold-Tap Flavor」を追加。Importすると一緒に復元します。これまではキーボード本体にしか残っていなかったので、実機をリセットすると手で設定し直す必要がありました。バックアップしたときにデフォルトだった項目は、復元でもデフォルトに戻します', 'これより前に書き出したファイルにはこの設定が入っていないので、Importしても今の設定はそのままです。リセットに備えるには、USB接続中にもう一度Exportしてください', 'FWの更新は不要です。模擬デバイスで確認しており、実機での確認はまだ行っていません'] },
                 { v: '0.38.79.0', at: '2026-12-21 JST', changes: ['Macアプリ版: 署名を新しい証明書(Apple の Developer ID G2)に更新しました。旧い証明書は2027年2月1日に失効するためです。機能の変更はありません'] },
                 { v: '0.38.78.0', at: '2026-12-12 JST', changes: ['Write: 書き込む前にStudioと実機を見比べ、今回変更していないのに中身が違うキーがあれば一覧で知らせるように(USB接続のみ)。「Studioの内容にそろえる」「今回変更した分だけ」「中止」から選べます。これまでWriteは画面で変更したキーしか送らなかったので、実機をリセットした後などに、Studioには表示されているのに実機では効かないキーが残っていました', 'Write前バックアップ: USB接続では、最後にReadした内容ではなく、書き込む直前に実機から読んだキー配置を保存するようにしました', 'Readしたままの長押しキー(Mod-Tap)を書き直すと、長押し側が修飾キーではなくタップ側のキーになってしまう不具合を修正', '「Scrl Inv」「Reset」「BT Nxt」「BT Prv」のキーを書き込めなかったのを修正', 'マクロを割り当てていたキーをNoneなどに変えた後、そのマクロが無くなると「マクロが存在しません」という監査エラーが出ていたのを修正', 'FWの更新は不要です。模擬デバイスで確認しており、実機での確認はまだ行っていません'] },
                 { v: '0.38.77.0', at: '2026-12-09 JST', changes: ['マクロ名の欄: 日本語入力(かなモード)のまま打っても英数字で入るように。これまでは、かなで打つと文字が消えて何も入力できないように見えていました。入力中はかなが表示されますが、確定すると押したキーの英数字に置き換わります。'] },

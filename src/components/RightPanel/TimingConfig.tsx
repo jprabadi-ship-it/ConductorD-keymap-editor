@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { KeymapStore } from '../../store/useKeymapStore';
-import { isConnected, isUnlocked, requestUnlock, getTappingTerm, setTappingTerm, saveChanges, listBehaviors, getBehaviorDetails, getHoldTapPositions, setHoldTapPositions, getHoldTapFlavor, setHoldTapFlavor, getKeyRepeatEnabled, setKeyRepeatEnabled, unlockFailureMessage } from '../../services/usbService';
+import { isConnected, isUnlocked, requestUnlock, getTappingTerm, setTappingTerm, saveChanges, listBehaviors, getBehaviorDetails, getHoldTapPositions, setHoldTapPositions, getHoldTapFlavor, setHoldTapFlavor, getKeyRepeatEnabled, setKeyRepeatEnabled, unlockFailureMessage, POSITIONAL_HOLD_TAP_NAMES, FLAVOR_HOLD_TAP_NAMES } from '../../services/usbService';
 import { debugLog } from '../DebugConsole';
 import { keyIdsToPositions, positionsToKeyIds } from '../../data/layout';
 import { MiniKeyboardPicker } from './MiniKeyboardPicker';
@@ -12,11 +12,6 @@ interface Props {
 }
 
 const PRESETS = [150, 175, 200, 250, 300];
-
-// Named hold-tap behaviors with positional gating (hold-trigger-key-positions),
-// defined in config/monokey.keymap. Resolved to a Studio behaviorId by name at
-// runtime since local IDs aren't stable identifiers we can hardcode.
-const POSITIONAL_HOLD_TAP_NAMES = ['mt_shift_z', 'lt6_j'] as const;
 
 // Firmware cap on hold-trigger positions per behavior: max_count:32 on
 // Set/GetHoldTapPositions in zmk/behaviors.options and
@@ -35,17 +30,13 @@ interface HoldTapEntry {
   hasOverride: boolean;
 }
 
-// Every hold-tap behavior instance in this keymap, and how it's identified
-// to Studio: &mt/&lt report their built-in display-name, the project's own
-// custom instances (config/monokey.keymap) have no display-name set so
-// Studio falls back to their devicetree node label.
-const FLAVOR_HOLD_TAP_NAMES = [
-  { name: 'Mod-Tap', label: '&mt（親指段の汎用Modタップ）' },
-  { name: 'Layer-Tap', label: '&lt（親指段の汎用レイヤータップ）' },
-  { name: 'mt_shift', label: 'mt_shift（親指段のShift）' },
-  { name: 'lt6_j', label: 'lt6_j（Jキー: layer6タップ）' },
-  { name: 'mt_shift_z', label: 'mt_shift_z（Zキー: Shiftタップ）' },
-] as const;
+const FLAVOR_LABELS: Record<typeof FLAVOR_HOLD_TAP_NAMES[number], string> = {
+  'Mod-Tap': '&mt（親指段の汎用Modタップ）',
+  'Layer-Tap': '&lt（親指段の汎用レイヤータップ）',
+  mt_shift: 'mt_shift（親指段のShift）',
+  lt6_j: 'lt6_j（Jキー: layer6タップ）',
+  mt_shift_z: 'mt_shift_z（Zキー: Shiftタップ）',
+};
 
 // Wire encoding matches firmware's enum flavor / the devicetree flavor
 // property's enum string order -- 0-3, no translation needed either side.
@@ -82,7 +73,7 @@ function statusNote(status: LoadStatus): string | null {
 const initialHoldTapEntries = (): HoldTapEntry[] =>
   POSITIONAL_HOLD_TAP_NAMES.map(name => ({ name, behaviorId: null, keyIds: [], hasOverride: false }));
 const initialFlavorEntries = (): FlavorEntry[] =>
-  FLAVOR_HOLD_TAP_NAMES.map(({ name, label }) => ({ name, label, behaviorId: null, flavor: 0, hasOverride: false }));
+  FLAVOR_HOLD_TAP_NAMES.map(name => ({ name, label: FLAVOR_LABELS[name], behaviorId: null, flavor: 0, hasOverride: false }));
 
 function RowMessageLine({ msg }: { msg: RowMessage }) {
   return (
@@ -107,6 +98,16 @@ export function TimingConfig({ store, connected }: Props) {
   const [keyRepeatEnabled, setKeyRepeatEnabledState] = useState(false);
   const [keyRepeatStatus, setKeyRepeatStatus] = useState<LoadStatus>('offline');
   const [keyRepeatBusy, setKeyRepeatBusy] = useState(false);
+
+  useEffect(() => {
+    const reloadAll = () => {
+      setTtReload(n => n + 1);
+      setHoldTapReload(n => n + 1);
+      setFlavorReload(n => n + 1);
+    };
+    window.addEventListener('device-settings-imported', reloadAll);
+    return () => window.removeEventListener('device-settings-imported', reloadAll);
+  }, []);
 
   // Each loader keys on the connection state (and its section's reload
   // counter), not on a "loaded" flag: the flag never changed while offline,
@@ -223,7 +224,8 @@ export function TimingConfig({ store, connected }: Props) {
       if (cancelled) return;
       if (ids.length === 0) { setFlavorStatus('failed'); return; }
       const entries: FlavorEntry[] = [];
-      for (const { name, label } of FLAVOR_HOLD_TAP_NAMES) {
+      for (const name of FLAVOR_HOLD_TAP_NAMES) {
+        const label = FLAVOR_LABELS[name];
         let behaviorId: number | null = null;
         for (const id of ids) {
           const details = await getBehaviorDetails(id);

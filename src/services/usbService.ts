@@ -1887,6 +1887,101 @@ export async function setOsConfig(enabled: boolean, osMap: number[]): Promise<bo
   }
 }
 
+// Hold-tap behaviors with positional gating (hold-trigger-key-positions),
+// defined in config/monokey.keymap. Resolved to a behaviorId by name at
+// runtime since local IDs aren't stable identifiers we can hardcode.
+export const POSITIONAL_HOLD_TAP_NAMES = ['mt_shift_z', 'lt6_j'] as const;
+
+// Every hold-tap behavior instance in this keymap, and how it's identified
+// to Studio: &mt/&lt report their built-in display-name, the project's own
+// custom instances (config/monokey.keymap) have no display-name set so
+// Studio falls back to their devicetree node label.
+export const FLAVOR_HOLD_TAP_NAMES = ['Mod-Tap', 'Layer-Tap', 'mt_shift', 'lt6_j', 'mt_shift_z'] as const;
+
+// Asks the device rather than behaviorCache: ids can be renumbered by a
+// settings_reset, which is exactly when a backup gets restored, and the cache
+// outlives the connection. A stale id would write to another behavior.
+async function readHoldTapIds(): Promise<Map<string, number>> {
+  const ids = new Map<string, number>();
+  const missing = new Set<string>(FLAVOR_HOLD_TAP_NAMES);
+  for (const id of await listBehaviors()) {
+    if (missing.size === 0) break;
+    try {
+      const resp = await sendRequest({ behaviors: { getBehaviorDetails: { behaviorId: id } } });
+      const name = resp.behaviors?.getBehaviorDetails?.displayName;
+      if (missing.delete(name)) ids.set(name, id);
+    } catch (e: any) {
+      debugLog('WRN', 'USB', `getBehaviorDetails(${id}) failed: ${e.message}`);
+    }
+  }
+  return ids;
+}
+
+async function collectHoldTaps(): Promise<NonNullable<DeviceSettingsSnapshot['holdTaps']>> {
+  // These reads are refused while the device is locked.
+  if (!isUnlocked()) await requestUnlock();
+  const ids = await readHoldTapIds();
+  const holdTaps: NonNullable<DeviceSettingsSnapshot['holdTaps']> = [];
+  for (const name of FLAVOR_HOLD_TAP_NAMES) {
+    const id = ids.get(name);
+    if (id === undefined) {
+      debugLog('WRN', 'USB', `Hold-tap "${name}" not found on the device: not in this backup`);
+      continue;
+    }
+    const entry: (typeof holdTaps)[number] = { name };
+    if ((POSITIONAL_HOLD_TAP_NAMES as readonly string[]).includes(name)) {
+      const p = await getHoldTapPositions(id);
+      if (p) entry.positions = p.hasRuntimeOverride ? p.positions : null;
+      else debugLog('WRN', 'USB', `Hold-tap "${name}" positions could not be read: not in this backup`);
+    }
+    const f = await getHoldTapFlavor(id);
+    if (f) entry.flavor = f.hasRuntimeOverride ? f.flavor : null;
+    else debugLog('WRN', 'USB', `Hold-tap "${name}" flavor could not be read: not in this backup`);
+    if (entry.positions !== undefined || entry.flavor !== undefined) holdTaps.push(entry);
+  }
+  return holdTaps;
+}
+
+// False when a backup lacks any of the Timing tab's hold-tap settings, so
+// Export can say so instead of handing over a silently partial file.
+export function hasAllHoldTaps(snapshot: DeviceSettingsSnapshot): boolean {
+  return FLAVOR_HOLD_TAP_NAMES.every(name => {
+    const entry = snapshot.holdTaps?.find(h => h.name === name);
+    return entry?.flavor !== undefined &&
+      (entry.positions !== undefined || !(POSITIONAL_HOLD_TAP_NAMES as readonly string[]).includes(name));
+  });
+}
+
+// Writes only what differs: each set is a flash write on the device.
+async function applyHoldTaps(
+  holdTaps: NonNullable<DeviceSettingsSnapshot['holdTaps']>,
+  remember: (label: string, action: Promise<boolean>) => Promise<boolean>,
+): Promise<void> {
+  const ids = await readHoldTapIds();
+  for (const { name, positions, flavor } of holdTaps) {
+    const id = ids.get(name);
+    if (id === undefined) {
+      await remember(`hold-tap ${name} (not on this device)`, Promise.resolve(false));
+      continue;
+    }
+    if (positions !== undefined) {
+      const now = await getHoldTapPositions(id);
+      const wanted = positions === null ? null : [...positions].sort((a, b) => a - b).join(',');
+      const current = now?.hasRuntimeOverride ? [...now.positions].sort((a, b) => a - b).join(',') : null;
+      if (!now || wanted !== current) {
+        await remember(`hold-tap ${name} positions`, setHoldTapPositions(id, positions ?? [], positions === null));
+      }
+    }
+    if (flavor !== undefined) {
+      const now = await getHoldTapFlavor(id);
+      const current = now?.hasRuntimeOverride ? now.flavor : null;
+      if (!now || flavor !== current) {
+        await remember(`hold-tap ${name} flavor`, setHoldTapFlavor(id, flavor ?? 0, flavor === null));
+      }
+    }
+  }
+}
+
 function stripCursor(sensitivity: { cpi: number; cursorNum: number; cursorDen: number; scrollNum: number; scrollDen: number; scrollInverted: boolean }): SensitivitySnapshot {
   return { cpi: sensitivity.cpi, scrollNum: sensitivity.scrollNum, scrollDen: sensitivity.scrollDen, scrollInverted: sensitivity.scrollInverted };
 }
@@ -1944,6 +2039,8 @@ export async function collectDeviceSettingsSnapshot(options?: { includeAllSlotPr
 
   if (device) snapshot.device = device;
   if (tappingTerm !== null) snapshot.tappingTerm = tappingTerm;
+  const holdTaps = await collectHoldTaps();
+  if (holdTaps.length > 0) snapshot.holdTaps = holdTaps;
   if (bluetoothProfiles) snapshot.bluetoothProfiles = bluetoothProfiles;
   if (usbSlots) snapshot.usbSlots = usbSlots;
   if (sensitivity || autoLayer || precisionScale || speedScale || accel || inertia || dragScale) {
@@ -2039,6 +2136,8 @@ export async function applyDeviceSettingsSnapshot(snapshot: DeviceSettingsSnapsh
   if (snapshot.tappingTerm !== undefined) {
     await remember('tapping term', setTappingTerm(snapshot.tappingTerm));
   }
+
+  if (snapshot.holdTaps) await applyHoldTaps(snapshot.holdTaps, remember);
 
   if (snapshot.bluetoothProfiles?.profiles) {
     for (let i = 0; i < snapshot.bluetoothProfiles.profiles.length; i++) {
