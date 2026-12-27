@@ -329,6 +329,12 @@ export function TrackballConfig({ store, connected }: Props) {
   // slot comparison table is populated only when the user explicitly clicks
   // "比較を更新".
   useEffect(() => {
+    const reload = () => { setLoaded(false); setReloadTick(n => n + 1); };
+    window.addEventListener('device-settings-imported', reload);
+    return () => window.removeEventListener('device-settings-imported', reload);
+  }, []);
+
+  useEffect(() => {
     if (!connected) setLoaded(false);
   }, [connected]);
 

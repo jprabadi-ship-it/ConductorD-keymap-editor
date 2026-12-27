@@ -43,10 +43,27 @@ class FakeKeyboard {
     this.gestures = {}; // endpoint * 4 + direction -> binding
     this.gesturesEnabled = false;
     this.keyRepeat = false;
+    this.slot = 0; // output in use: USB 0-4, then BT 0-4
+    this.usbSlot = 0;
+    this.btProfile = 0;
+    this.osProfile = true; // false = built without it, like the dongle
+    this.btConnected = new Set([0, 1, 2, 3, 4]);
+    this.pointing = Array.from({ length: 10 }, FakeKeyboard.factoryPointing);
     this.fail = new Set(); // RPCs answered with an error
     this.log = [];
     this.factoryKeymap();
     this.reader = null;
+  }
+  // One output's trackball settings, by the name of the RPC's payload.
+  static factoryPointing() {
+    return {
+      Sensitivity: { cursor: { numerator: 1, denominator: 1 }, scroll: { numerator: 1, denominator: 1 }, cpi: 0 },
+      PrecisionScale: { precision: { numerator: 1, denominator: 4 } },
+      SpeedScale: { speed: { numerator: 1, denominator: 1 } },
+      Accel: { accel: { enabled: true, maxMilli: 1200, threshold: 10, range: 28 } },
+      Inertia: { inertia: { enabled: false, decayMilli: 900, startSpeed: 8 } },
+      DragScale: { dragScale: { enabled: false, numerator: 1, denominator: 2 } },
+    };
   }
   id(name) { const i = this.names.indexOf(name); return i < 0 ? undefined : i + 1; }
   nameOf(id) { return this.names[id - 1]; }
@@ -113,6 +130,15 @@ class FakeKeyboard {
     setTimeout(() => this.push(new Uint8Array(out)), 0);
   }
   handle(rpc, a) {
+    const pointing = /^(get|set)(Sensitivity|PrecisionScale|SpeedScale|Accel|Inertia|DragScale)$/.exec(rpc);
+    if (pointing?.[1] === 'get') return this.pointing[this.slot][pointing[2]];
+    if (pointing) {
+      const stored = JSON.parse(JSON.stringify(a));
+      // proto3 leaves "false" off the wire; the firmware reads it as false.
+      if (/Accel|Inertia|DragScale/.test(pointing[2])) Object.values(stored)[0].enabled ??= false;
+      this.pointing[this.slot][pointing[2]] = stored;
+      return { ok: true };
+    }
     switch (rpc) {
       case 'getLockState': return 1;
       case 'listAllBehaviors': return { behaviors: this.names.map((_, i) => i + 1) };
@@ -150,8 +176,20 @@ class FakeKeyboard {
       }
       case 'getGestureConfig': {
         const slots = Array.from({ length: 40 }, (_, i) => this.gestures[i]);
-        return { enabled: this.gesturesEnabled, endpointCount: 10, activeEndpoint: 0, hasOverride: slots.map(Boolean), overrides: slots.map(g => (g ? this.wire(g) : { behaviorId: 0, param1: 0, param2: 0 })) };
+        return { enabled: this.gesturesEnabled, endpointCount: 10, activeEndpoint: this.slot, hasOverride: slots.map(Boolean), overrides: slots.map(g => (g ? this.wire(g) : { behaviorId: 0, param1: 0, param2: 0 })) };
       }
+      case 'getAutoLayer': return { enabled: true, requirePriorIdleMs: 100, excludedPositions: [], motionThreshold: 5, durationMs: 500 };
+      case 'setAutoLayer': return { ok: true };
+      case 'getUsbSlots': return { slots: Array.from({ length: 5 }, () => ({ name: '' })), activeIndex: this.usbSlot };
+      case 'getBleProfiles': return { profiles: Array.from({ length: 5 }, () => ({ name: '', connected: false })), activeIndex: this.btProfile };
+      case 'setUsbSlotName': case 'setBleProfileName': return true;
+      case 'getOsConfig': return !this.osProfile ? { enabled: false, osMap: [], endpointCount: 0, activeEndpoint: 0, activeOs: 0 } : { enabled: false, osMap: [], endpointCount: 10, activeEndpoint: this.slot, activeOs: 0 };
+      case 'setOsConfig': return true;
+      case 'setActiveUsbSlot': this.slot = this.usbSlot = a.slotIndex; return true;
+      case 'setActiveBleProfile': // like the firmware: says true, and stays on USB without a host
+        this.btProfile = a.profileIndex;
+        this.slot = this.btConnected.has(a.profileIndex) ? 5 + a.profileIndex : this.usbSlot;
+        return true;
       case 'getKeyRepeatEnabled': return this.keyRepeat;
       case 'setKeyRepeatEnabled': this.keyRepeat = a.enabled; return true;
       case 'setGestureEnabled': this.gesturesEnabled = a.enabled; return true;
@@ -176,6 +214,8 @@ class FakeKeyboard {
     this.gestures = {};
     this.gesturesEnabled = false;
     this.keyRepeat = false;
+    this.slot = this.usbSlot = this.btProfile = 0;
+    this.pointing = Array.from({ length: 10 }, FakeKeyboard.factoryPointing);
     this.combos = [this.combo('factory', [17, 18], 'Momentary Layer', 5)];
     this.factoryKeymap();
   }
@@ -526,6 +566,113 @@ try {
       check('unreadable is left out, not saved as off', !('keyRepeat' in await backup(usb)));
     });
   }
+
+  const tuned = n => ({
+    Sensitivity: { cursor: { numerator: 1, denominator: 1 }, scroll: { numerator: 2 + n, denominator: 3 }, cpi: 800 + n },
+    PrecisionScale: { precision: { numerator: 1, denominator: 5 + n } },
+    SpeedScale: { speed: { numerator: 3 + n, denominator: 2 } },
+    Accel: { accel: { enabled: false, maxMilli: 1500 + n, threshold: 12, range: 30 } },
+    Inertia: { inertia: { enabled: true, decayMilli: 800 + n, startSpeed: 6 } },
+    DragScale: { dragScale: { enabled: true, numerator: 1, denominator: 3 + n } },
+  });
+  const factory = JSON.stringify(FakeKeyboard.factoryPointing());
+  const sorted = o => (o && typeof o === 'object' ? Object.fromEntries(Object.keys(o).sort().map(k => [k, sorted(o[k])])) : o);
+  const samePointing = (a, b) => JSON.stringify(sorted(a)) === JSON.stringify(sorted(b));
+  const noGaps = g => !g.incomplete && g.emptySlots.length === 0;
+  const cpis = kb => kb.pointing.map(p => p.Sensitivity.cpi).join();
+  const switches = kb => kb.log.filter(rpc => rpc.startsWith('setActive')).length;
+  for (const slot of [2, 7]) {
+    await run(`trackball backup, active slot only (${slot})`, async ({ usb, kb, connect, replug }) => {
+      kb.pointing = kb.pointing.map((_, n) => tuned(n));
+      kb.slot = slot;
+      await connect();
+      kb.log = [];
+      const file = await backup(usb);
+      check('the output is not switched to make it', switches(kb) === 0);
+      check('the backup is complete', noGaps(usb.trackballGaps(file, false)), JSON.stringify(file.trackball));
+      await replug(() => kb.settingsReset()); // back on slot 0
+      kb.log = [];
+      const { ok } = await usb.applyDeviceSettingsSnapshot(file);
+      check('it goes back to the same slot', ok && samePointing(kb.pointing[slot], tuned(slot)), JSON.stringify(kb.pointing[slot]));
+      check('no other slot is touched', kb.pointing.every((p, n) => n === slot || JSON.stringify(p) === factory));
+      check('the output in use is the same as before', switches(kb) === 3 && kb.slot === 0 && kb.usbSlot === 0 && kb.btProfile === 0, `${switches(kb)} switches, on ${kb.slot}`);
+      kb.fail.add('getDragScale');
+      check('says so when one could not be read', usb.trackballGaps(await backup(usb), false).incomplete);
+      for (const rpc of ['Sensitivity', 'PrecisionScale', 'SpeedScale', 'Accel', 'Inertia']) kb.fail.add(`get${rpc}`);
+      const none = await backup(usb);
+      kb.log = [];
+      check('nothing read, nothing switched', !none.trackballProfiles && (await usb.applyDeviceSettingsSnapshot(none)).ok && switches(kb) === 0);
+      kb.fail = new Set(['getOsConfig', 'getGestureConfig']);
+      kb.slot = slot;
+      const unknown = await backup(usb);
+      check('kept without a slot when the slot is unknown', !unknown.trackballProfiles && unknown.trackball?.sensitivity?.cpi === 800 + slot, JSON.stringify(unknown.trackball));
+    });
+  }
+  await run('trackball backup, all slots', async ({ usb, kb, connect, replug }) => {
+    kb.pointing = kb.pointing.map((_, n) => tuned(n));
+    kb.slot = 7;
+    kb.btProfile = 2;
+    kb.usbSlot = 3;
+    await connect();
+    const full = async () => JSON.parse(JSON.stringify(await usb.collectDeviceSettingsSnapshot({ includeAllSlotProfiles: true })));
+    const file = await full();
+    check('the backup is complete and the output is back', noGaps(usb.trackballGaps(file, true)) && kb.slot === 7 && kb.usbSlot === 3, `on ${kb.slot}`);
+    await replug(() => kb.settingsReset());
+    const { ok } = await usb.applyDeviceSettingsSnapshot(file);
+    check('every slot is restored', ok && kb.pointing.every((p, n) => samePointing(p, tuned(n))));
+    for (const rpc of ['getUsbSlots', 'getBleProfiles', 'getDragScale', 'getAutoLayer']) {
+      kb.fail = new Set([rpc]);
+      check(`says so when ${rpc} fails`, usb.trackballGaps(await full(), true).incomplete);
+    }
+  });
+
+  await run('trackball backup, firmware without the OS profile', async ({ usb, kb, connect }) => {
+    kb.osProfile = false;
+    kb.pointing = kb.pointing.map((_, n) => tuned(n));
+    kb.slot = kb.usbSlot = 2;
+    await connect();
+    const one = await backup(usb);
+    check('the active slot is filed under its number', one.trackballProfiles?.profiles[2].sensitivity?.cpi === 802);
+    const file = JSON.parse(JSON.stringify(await usb.collectDeviceSettingsSnapshot({ includeAllSlotProfiles: true })));
+    check('all slots are saved and the output is back', noGaps(usb.trackballGaps(file, true)) && kb.slot === 2, `on ${kb.slot}`);
+    kb.pointing = Array.from({ length: 10 }, FakeKeyboard.factoryPointing);
+    const r = await usb.applyDeviceSettingsSnapshot(file);
+    check('all slots are restored and the output is back', r.ok && kb.pointing.every((p, n) => samePointing(p, tuned(n))) && kb.slot === 2, `${cpis(kb)} on ${kb.slot}`);
+  });
+
+  await run('trackball backup, no output connected', async ({ usb, kb, connect }) => {
+    await connect();
+    kb.usbSlot = 3; // Studio over Bluetooth, no cable: slot 0 is reported
+    await usb.collectDeviceSettingsSnapshot({ includeAllSlotProfiles: true });
+    check('the selected USB slot is kept', kb.usbSlot === 3, `${kb.usbSlot}`);
+  });
+
+  await run('trackball backup, Bluetooth hosts away', async ({ usb, kb, connect }) => {
+    kb.pointing = kb.pointing.map((_, n) => tuned(n));
+    await connect();
+    const full = async () => JSON.parse(JSON.stringify(await usb.collectDeviceSettingsSnapshot({ includeAllSlotProfiles: true })));
+    const file = await full();
+    kb.btConnected = new Set([1]);
+    kb.btProfile = 1;
+    const partial = await full();
+    check('both selections are back', kb.slot === 0 && kb.usbSlot === 0 && kb.btProfile === 1, `${kb.usbSlot} ${kb.btProfile}`);
+    check('names the outputs it could not read', usb.trackballGaps(partial, true).emptySlots.join() === '5,7,8,9', JSON.stringify(usb.trackballGaps(partial, true)));
+    check('and saves nothing under them', partial.trackballProfiles.profiles.map(p => p.sensitivity?.cpi ?? '').join() === '800,801,802,803,804,,806,,,');
+    kb.pointing = Array.from({ length: 10 }, FakeKeyboard.factoryPointing);
+    const r = await usb.applyDeviceSettingsSnapshot(file);
+    check('only outputs that were reached are written', cpis(kb) === '800,801,802,803,804,0,806,0,0,0', cpis(kb));
+    check('says which ones were not restored', !r.ok && r.skippedSlots.join() === '5,7,8,9', JSON.stringify(r));
+    check('the output is back', kb.slot === 0, `on ${kb.slot}`);
+
+    kb.btConnected = new Set([2]);
+    kb.slot = 7;
+    const one = await backup(usb);
+    kb.btConnected = new Set();
+    kb.slot = 0;
+    kb.pointing = Array.from({ length: 10 }, FakeKeyboard.factoryPointing);
+    const r1 = await usb.applyDeviceSettingsSnapshot(one);
+    check('a single slot is not written to USB instead', cpis(kb) === '0,0,0,0,0,0,0,0,0,0' && !r1.ok && r1.skippedSlots.join() === '7', `${cpis(kb)} ${JSON.stringify(r1)}`);
+  });
 
   await run('gesture backup made before names were kept', async ({ usb, kb, connect, replug }) => {
     kb.gestures = { ...GESTURES };

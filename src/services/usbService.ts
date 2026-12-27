@@ -1,3 +1,4 @@
+import { USB_SLOT_COUNT, endpointLabel } from '../data/devices';
 import protobuf from 'protobufjs';
 import { debugLog } from '../components/DebugConsole';
 import protoJson from '../data/zmk-studio-proto.json';
@@ -2041,8 +2042,6 @@ async function applyGestureConfig(
 }
 
 async function collectHoldTaps(): Promise<NonNullable<DeviceSettingsSnapshot['holdTaps']>> {
-  // These reads are refused while the device is locked.
-  if (!isUnlocked()) await requestUnlock();
   const ids = await readHoldTapIds();
   const holdTaps: NonNullable<DeviceSettingsSnapshot['holdTaps']> = [];
   for (const name of FLAVOR_HOLD_TAP_NAMES) {
@@ -2073,6 +2072,76 @@ export function hasAllHoldTaps(snapshot: DeviceSettingsSnapshot): boolean {
     return entry?.flavor !== undefined &&
       (entry.positions !== undefined || !(POSITIONAL_HOLD_TAP_NAMES as readonly string[]).includes(name));
   });
+}
+
+type SlotProfile = NonNullable<DeviceSettingsSnapshot['trackballProfiles']>['profiles'][number];
+
+// What a backup lacks of the trackball settings. emptySlots: outputs that could
+// not be selected (usually Bluetooth without its host), when all were asked
+// for. incomplete: anything else that could not be read.
+export function trackballGaps(snapshot: DeviceSettingsSnapshot, allSlots: boolean): { emptySlots: number[]; incomplete: boolean } {
+  const complete = (p?: SlotProfile) =>
+    !!(p?.sensitivity && p.precisionScale && p.speedScale && p.accel && p.inertia && p.dragScale);
+  const profiles = snapshot.trackballProfiles?.profiles ?? [];
+  const noAml = !snapshot.trackball?.autoLayer;
+  if (!allSlots) return { emptySlots: [], incomplete: noAml || !(profiles.some(complete) || complete(snapshot.trackball)) };
+  const { usbSlots, bluetoothProfiles } = snapshot;
+  if (!usbSlots || !bluetoothProfiles || profiles.length !== usbSlots.slots.length + bluetoothProfiles.profiles.length) {
+    return { emptySlots: [], incomplete: true };
+  }
+  const isEmpty = (p: SlotProfile) => Object.keys(p).length === 0;
+  return {
+    emptySlots: profiles.flatMap((p, n) => (isEmpty(p) ? [n] : [])),
+    incomplete: noAml || profiles.some(p => !isEmpty(p) && !complete(p)),
+  };
+}
+
+const setActiveOutput = (endpoint: number): Promise<boolean> => endpoint < USB_SLOT_COUNT
+  ? setActiveUsbSlot(endpoint)
+  : setActiveBleProfile(endpoint - USB_SLOT_COUNT);
+
+// Both configs report the output in use, but firmware built without the OS
+// profile (the dongle) answers getOsConfig with zeros instead of an error: no
+// endpoints means no answer, not "USB 0".
+type EndpointReport = { endpointCount?: number; activeEndpoint?: number } | null | undefined;
+const activeOutputOf = (...reports: EndpointReport[]): number | undefined =>
+  reports.find(r => (r?.endpointCount ?? 0) > 0)?.activeEndpoint;
+
+const getActiveOutput = async (): Promise<number | undefined> =>
+  activeOutputOf(await getOsConfig()) ?? activeOutputOf(await getGestureConfig());
+
+// The output in use, plus the slot each of USB and Bluetooth has selected: the
+// one not in use is remembered by the device too, and a scan moves both.
+interface OutputSelection { active?: number; usb?: number; bt?: number }
+const getOutputSelection = async (): Promise<OutputSelection> => ({
+  active: await getActiveOutput(),
+  usb: (await getUsbSlots())?.activeIndex,
+  bt: (await getBleProfiles())?.activeIndex,
+});
+async function restoreOutputSelection({ active, usb, bt }: OutputSelection): Promise<boolean> {
+  if (active === undefined) {
+    debugLog('ERR', 'USB', 'Could not determine the original active output; left on the last one used. Check the active USB slot / BLE profile on the device.');
+    return false;
+  }
+  if (active < USB_SLOT_COUNT) {
+    if (bt !== undefined && bt < 5) await setActiveBleProfile(bt); // 5 is Studio's own hidden profile
+    // With nothing connected the device reports 0, whatever slot is selected.
+    return setActiveUsbSlot(usb ?? active);
+  }
+  if (usb !== undefined) await setActiveUsbSlot(usb);
+  return setActiveOutput(active);
+}
+
+// Trackball reads and writes go to the output really in use. Selecting a
+// Bluetooth profile whose host is not connected succeeds, but the keyboard
+// stays on USB: without this check its values would be another output's, and a
+// restore would overwrite that one.
+async function reachOutput(endpoint: number): Promise<boolean> {
+  if (!(await setActiveOutput(endpoint))) return false;
+  const actual = await getActiveOutput();
+  if (actual === endpoint) return true;
+  debugLog('WRN', 'USB', `Output ${endpointLabel(endpoint)} is not available (not connected?): its trackball settings are skipped`);
+  return false;
 }
 
 // Writes only what differs: each set is a flash write on the device.
@@ -2120,13 +2189,12 @@ export async function collectDeviceSettingsSnapshot(options?: { includeAllSlotPr
     return snapshot;
   }
 
-  // Per-slot cycling below requires secured RPCs (set_active_usb_slot /
-  // set_active_ble_profile); if the device can't be unlocked, every switch
-  // would silently fail and leave the snapshot full of empty {} entries
-  // that look like "no per-slot config" instead of "couldn't read this".
+  // The trackball and hold-tap reads and the per-slot cycling below are all
+  // secured RPCs. If the device can't be unlocked, every switch would silently
+  // fail and leave the snapshot full of empty {} entries.
   let includeAllSlotProfiles = options?.includeAllSlotProfiles ?? true;
-  if (includeAllSlotProfiles && !isUnlocked() && !(await requestUnlock())) {
-    debugLog('WRN', 'USB', 'Device is locked: skipping per-slot trackball backup, exporting current slot only');
+  if (!isUnlocked() && !(await requestUnlock())) {
+    debugLog('WRN', 'USB', 'Device is locked: some settings will be missing from this backup');
     includeAllSlotProfiles = false;
   }
 
@@ -2165,19 +2233,41 @@ export async function collectDeviceSettingsSnapshot(options?: { includeAllSlotPr
   if (keyRepeat !== null) snapshot.keyRepeat = keyRepeat;
   const holdTaps = await collectHoldTaps();
   if (holdTaps.length > 0) snapshot.holdTaps = holdTaps;
-  // After collectHoldTaps, which unlocks the device: names are refused before.
   const gestureConfig = await collectGestureConfig();
   if (bluetoothProfiles) snapshot.bluetoothProfiles = bluetoothProfiles;
   if (usbSlots) snapshot.usbSlots = usbSlots;
+  // Trackball settings belong to an output slot. Without the full scan only the
+  // active one is known: file it under its number, so a restore cannot put it
+  // on another output. Slot numbers need both lists; short of that, keep the
+  // values without a slot rather than lose them.
+  const activeEndpoint = activeOutputOf(osConfig, gestureConfig);
+  const slotCount = usbSlots && bluetoothProfiles ? usbSlots.slots.length + bluetoothProfiles.profiles.length : 0;
+  const activeSlotOnly = !includeAllSlotProfiles && activeEndpoint !== undefined && activeEndpoint < slotCount;
+  const perSlot = activeSlotOnly || (includeAllSlotProfiles && !!(usbSlots || bluetoothProfiles));
   if (sensitivity || autoLayer || precisionScale || speedScale || accel || inertia || dragScale) {
     snapshot.trackball = {};
-    if (sensitivity && !(usbSlots || bluetoothProfiles)) snapshot.trackball.sensitivity = stripCursor(sensitivity);
+    if (sensitivity && !perSlot) snapshot.trackball.sensitivity = stripCursor(sensitivity);
     if (autoLayer) snapshot.trackball.autoLayer = autoLayer;
-    if (precisionScale && !(usbSlots || bluetoothProfiles)) snapshot.trackball.precisionScale = precisionScale;
-    if (speedScale && !(usbSlots || bluetoothProfiles)) snapshot.trackball.speedScale = speedScale;
-    if (accel && !(usbSlots || bluetoothProfiles)) snapshot.trackball.accel = accel;
-    if (inertia && !(usbSlots || bluetoothProfiles)) snapshot.trackball.inertia = inertia;
-    if (dragScale && !(usbSlots || bluetoothProfiles)) snapshot.trackball.dragScale = dragScale;
+    if (precisionScale && !perSlot) snapshot.trackball.precisionScale = precisionScale;
+    if (speedScale && !perSlot) snapshot.trackball.speedScale = speedScale;
+    if (accel && !perSlot) snapshot.trackball.accel = accel;
+    if (inertia && !perSlot) snapshot.trackball.inertia = inertia;
+    if (dragScale && !perSlot) snapshot.trackball.dragScale = dragScale;
+  }
+
+  if (activeSlotOnly) {
+    const active: SlotProfile = {
+      ...(sensitivity && { sensitivity: stripCursor(sensitivity) }),
+      ...(precisionScale && { precisionScale }),
+      ...(speedScale && { speedScale }),
+      ...(accel && { accel }),
+      ...(inertia && { inertia }),
+      ...(dragScale && { dragScale }),
+    };
+    if (Object.keys(active).length > 0) {
+      const profiles = Array.from({ length: slotCount }, (_, n): SlotProfile => (n === activeEndpoint ? active : {}));
+      snapshot.trackballProfiles = { conductorSlotCount: slotCount, profiles };
+    }
   }
 
   if (includeAllSlotProfiles && (usbSlots || bluetoothProfiles)) {
@@ -2185,18 +2275,10 @@ export async function collectDeviceSettingsSnapshot(options?: { includeAllSlotPr
     const btCount = bluetoothProfiles?.profiles?.length ?? 0;
     const total = usbCount + btCount;
     const profiles: NonNullable<DeviceSettingsSnapshot['trackballProfiles']>['profiles'] = [];
-    // osConfig/gestureConfig's activeEndpoint is the only source that knows
-    // which of the 10 conductor slots is truly active right now (USB's and
-    // BLE's own activeIndex are tracked independently of each other and of
-    // which transport is actually selected). If neither is available, there
-    // is no safe guess — skip the restore below rather than silently
-    // defaulting to slot 0.
-    const originalEndpoint = osConfig?.activeEndpoint ?? gestureConfig?.activeEndpoint;
+    const original = { active: activeEndpoint, usb: usbSlots?.activeIndex, bt: bluetoothProfiles?.activeIndex };
 
     for (let slotIndex = 0; slotIndex < total; slotIndex++) {
-      const selected = slotIndex < usbCount
-        ? await setActiveUsbSlot(slotIndex)
-        : await setActiveBleProfile(slotIndex - usbCount);
+      const selected = await reachOutput(slotIndex);
       if (!selected) {
         profiles[slotIndex] = {};
         continue;
@@ -2218,13 +2300,7 @@ export async function collectDeviceSettingsSnapshot(options?: { includeAllSlotPr
       if (slotDragScale) profiles[slotIndex].dragScale = slotDragScale;
     }
 
-    if (originalEndpoint === undefined) {
-      debugLog('ERR', 'USB', 'Could not determine the original active output; left on the last scanned slot. Check the active USB slot / BLE profile on the device.');
-    } else if (originalEndpoint < usbCount) {
-      await setActiveUsbSlot(originalEndpoint);
-    } else if (originalEndpoint < total) {
-      await setActiveBleProfile(originalEndpoint - usbCount);
-    }
+    await restoreOutputSelection(original);
 
     snapshot.trackballProfiles = {
       conductorSlotCount: total,
@@ -2239,18 +2315,20 @@ export async function collectDeviceSettingsSnapshot(options?: { includeAllSlotPr
   return snapshot;
 }
 
-// skippedGestures: see applyGestureConfig.
-export async function applyDeviceSettingsSnapshot(snapshot: DeviceSettingsSnapshot): Promise<{ ok: boolean; skippedGestures: number[] }> {
+// skippedGestures: see applyGestureConfig. skippedSlots: outputs whose trackball
+// settings were not restored because they could not be selected.
+export async function applyDeviceSettingsSnapshot(snapshot: DeviceSettingsSnapshot): Promise<{ ok: boolean; skippedGestures: number[]; skippedSlots: number[] }> {
   if (!isConnected()) {
     debugLog('WRN', 'USB', 'Device settings import skipped: no device connected');
-    return { ok: false, skippedGestures: [] };
+    return { ok: false, skippedGestures: [], skippedSlots: [] };
   }
   if (!isUnlocked() && !(await requestUnlock())) {
     debugLog('ERR', 'USB', 'Device settings import failed: device is locked');
-    return { ok: false, skippedGestures: [] };
+    return { ok: false, skippedGestures: [], skippedSlots: [] };
   }
 
   let ok = true;
+  const skippedSlots: number[] = [];
   const remember = async (label: string, action: Promise<boolean>) => {
     const result = await action;
     if (!result) {
@@ -2329,13 +2407,23 @@ export async function applyDeviceSettingsSnapshot(snapshot: DeviceSettingsSnapsh
     const usbCount = snapshot.usbSlots?.slots?.length ?? 0;
     const btCount = snapshot.bluetoothProfiles?.profiles?.length ?? 0;
     const total = Math.min(trackballProfiles.profiles.length, usbCount + btCount);
-    const originalEndpoint = snapshot.osConfig?.activeEndpoint ?? snapshot.gestureConfig?.activeEndpoint;
+    // Back to the output in use now, not the one in use when it was exported.
+    const original = await getOutputSelection();
+    let current = original.active;
+    let switched = false;
 
     for (let slotIndex = 0; slotIndex < total; slotIndex++) {
-      const selected = slotIndex < usbCount
-        ? await remember(`select USB slot ${slotIndex}`, setActiveUsbSlot(slotIndex))
-        : await remember(`select BT profile ${slotIndex - usbCount}`, setActiveBleProfile(slotIndex - usbCount));
-      if (!selected) continue;
+      // Nothing saved for this slot: don't switch the output for it.
+      if (Object.keys(trackballProfiles.profiles[slotIndex] ?? {}).length === 0) continue;
+      if (current !== slotIndex) {
+        current = undefined;
+        switched = true;
+        if (!(await remember(`select ${endpointLabel(slotIndex)}`, reachOutput(slotIndex)))) {
+          skippedSlots.push(slotIndex);
+          continue;
+        }
+        current = slotIndex;
+      }
       const profile = trackballProfiles.profiles[slotIndex];
       if (profile?.sensitivity) {
         const s = profile.sensitivity;
@@ -2364,13 +2452,7 @@ export async function applyDeviceSettingsSnapshot(snapshot: DeviceSettingsSnapsh
       await remember(`save pointing ${slotIndex}`, saveChanges());
     }
 
-    if (originalEndpoint === undefined) {
-      debugLog('ERR', 'USB', 'Could not determine the original active output; left on the last restored slot. Check the active USB slot / BLE profile on the device.');
-    } else if (originalEndpoint < usbCount) {
-      await remember('restore active USB slot', setActiveUsbSlot(originalEndpoint));
-    } else if (originalEndpoint < usbCount + btCount) {
-      await remember('restore active BT profile', setActiveBleProfile(originalEndpoint - usbCount));
-    }
+    if (switched) await remember('return to the active output', restoreOutputSelection(original));
   }
 
   if (snapshot.osConfig) {
@@ -2388,7 +2470,7 @@ export async function applyDeviceSettingsSnapshot(snapshot: DeviceSettingsSnapsh
   }
 
   debugLog(ok ? 'INF' : 'WRN', 'USB', ok ? 'Device settings imported' : 'Device settings import completed with warnings');
-  return { ok, skippedGestures };
+  return { ok, skippedGestures, skippedSlots };
 }
 
 // --- Macro RPC ---
