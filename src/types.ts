@@ -119,6 +119,9 @@ export interface KeymapProject {
 
 export interface GestureBindingSnapshot {
   behaviorId: number;
+  // What a restore goes by; behaviorId is only the number it had on the device
+  // when it was read. Absent in backups made up to v0.38.81.
+  behaviorName?: string;
   param1: number;
   param2: number;
 }

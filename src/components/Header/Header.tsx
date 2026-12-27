@@ -1,7 +1,8 @@
 import { useState, useRef, useEffect } from 'react';
 import { version } from '../../../package.json';
 import { KeymapStore } from '../../store/useKeymapStore';
-import { applyDeviceSettingsSnapshot, collectDeviceSettingsSnapshot, hasAllHoldTaps, setKeyboardLayout } from '../../services/usbService';
+import { applyDeviceSettingsSnapshot, collectDeviceSettingsSnapshot, hasAllGestureNames, hasAllHoldTaps, setKeyboardLayout } from '../../services/usbService';
+import { overrideSlotLabel } from '../../data/devices';
 import { listWriteBackups, loadWriteBackup } from '../../services/writeBackups';
 import { ConnectionPanel } from '../LeftPanel/ConnectionPanel';
 
@@ -155,6 +156,9 @@ export function Header({ store, showConsole, onToggleConsole, usbConnected, conn
       if (!hasAllHoldTaps(data.deviceSettings)) {
         alert('Timingタブの長押し設定の一部を実機から読み取れなかったため、このファイルには入っていません。Debug Consoleを確認してください。');
       }
+      if (!hasAllGestureNames(data.deviceSettings)) {
+        alert('出力先ごとのジェスチャの動作の名前を実機から読み取れなかったため、このファイルからはその一部を復元できません。もう一度Exportしてください。');
+      }
     }
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -206,10 +210,15 @@ export function Header({ store, showConsole, onToggleConsole, usbConnected, conn
           store.importProject(data);
           if (data.osLayout) setKeyboardLayout(data.osLayout);
           if (data.deviceSettings && usbConnected) {
-            const ok = await applyDeviceSettingsSnapshot(data.deviceSettings);
+            const { ok, skippedGestures } = await applyDeviceSettingsSnapshot(data.deviceSettings);
             // An open Timing tab would keep showing -- and could save -- the old values.
             window.dispatchEvent(new Event('device-settings-imported'));
-            if (!ok) alert('一部の実機設定を復元できませんでした。Debug Consoleを確認してください。');
+            if (!ok) {
+              const gestures = skippedGestures.length > 0
+                ? `\n\n次のジェスチャは復元せず、実機の今の設定のままにしました: ${skippedGestures.map(overrideSlotLabel).join('、')}\nv0.38.81以前に書き出したファイルにはジェスチャの動作の名前が入っていないか、この実機に同じ動作が見つからないためです。「デバイス」タブで設定し直してください。`
+                : '';
+              alert(`一部の実機設定を復元できませんでした。Debug Consoleを確認してください。${gestures}`);
+            }
           }
         }
       } catch (err) {
@@ -236,6 +245,7 @@ export function Header({ store, showConsole, onToggleConsole, usbConnected, conn
             </div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
               {[
+                { v: '0.38.82.0', at: '2026-12-27 JST', changes: ['マクロが1つも入っていない実機（リセット直後など）でReadすると、Studioで作ったマクロが中身の空の「m_dyn_0」などに置き換わり、手順が失われる不具合を修正。実機にマクロが無いときも、読み取りに失敗したときも、Studio側のマクロを残します', 'File > Export: デバイス設定のバックアップに、出力先ごとのジェスチャの動作を名前でも保存するように。Importのときは名前で探すので、実機のリセットやファームウェア更新のあとでも同じ動作に戻ります。これまでは実機の中の番号だけで保存していたため、番号が振り直されると別の動作になり、復元も成功と表示していました', 'v0.38.81以前に書き出したファイルにはジェスチャの動作の名前が入っていません。番号が何を指すか確かめられないので、個別に設定したジェスチャは書き込まず、どれを復元しなかったかを知らせます。リセットに備えるには、USB接続中にもう一度Exportしてください', 'FWの更新は不要です。模擬デバイスで確認しており、実機での確認はまだ行っていません'] },
                 { v: '0.38.81.0', at: '2026-12-27 JST', changes: ['実機のリセットやファームウェア更新のあと、書き込んだキーやコンボが別の動作になることがある不具合を修正。実機の中の番号が振り直されても、Studioが前の接続の番号を使い続け、書き込みも成功と表示していました。接続し直したら、最初に使うときに番号を読み直します', 'J/Zなどのカスタム長押しキー(lt6_j、mt_shift_zなど)を、番号ではなく名前で覚えるように。リセット後も標準のLayer-Tap/Mod-Tapに置き換わりません。実機側だけ標準に変わっているときは、Write前の比較で知らせます', 'コンボだけで使っているマクロも、実機から消えていればWriteのときに自動で書き込むように', 'マクロの削除と「Write to Device」も同じ理由で別のマクロを消したり上書きしたりすることがあったので、実機のどこに入っているかを確かめてから行うように。確かめられないときは中止して知らせます', 'Write: 実機用に変換できないコンボが1つでもあるときは、実機のコンボを削除せず、どのコンボかを知らせるように。これまでは、変換できなかったコンボが実機から消えていました', '実機の動作一覧を読み込めないときは、キーもコンボも書き込まず、失敗と表示するように', 'FWの更新は不要です。ふだんの読み書きは実機で、番号が振り直される場面は模擬デバイスで確認しています'] },
                 { v: '0.38.80.0', at: '2026-12-27 JST', changes: ['File > Export: デバイス設定のバックアップに、Timingタブの「位置限定ホールドタップ」と「Hold-Tap Flavor」を追加。Importすると一緒に復元します。これまではキーボード本体にしか残っていなかったので、実機をリセットすると手で設定し直す必要がありました。バックアップしたときにデフォルトだった項目は、復元でもデフォルトに戻します', 'これより前に書き出したファイルにはこの設定が入っていないので、Importしても今の設定はそのままです。リセットに備えるには、USB接続中にもう一度Exportしてください', 'FWの更新は不要です。模擬デバイスで確認しており、実機での確認はまだ行っていません'] },
                 { v: '0.38.79.0', at: '2026-12-21 JST', changes: ['Macアプリ版: 署名を新しい証明書(Apple の Developer ID G2)に更新しました。旧い証明書は2027年2月1日に失効するためです。機能の変更はありません'] },

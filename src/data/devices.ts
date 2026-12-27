@@ -27,6 +27,13 @@ export const DIRECTION_LABELS: Record<Direction, { icon: string; label: string }
 
 export const overrideSlot = (endpointIndex: number, direction: Direction) => endpointIndex * 4 + DIRECTION_INDEX[direction];
 
+// The reverse, for messages: 22 -> "BT 0 ←".
+export function overrideSlotLabel(slot: number): string {
+  const endpoint = Math.floor(slot / 4);
+  const direction = (Object.keys(DIRECTION_INDEX) as Direction[]).find(d => DIRECTION_INDEX[d] === slot % 4)!;
+  return `${endpoint < USB_SLOT_COUNT ? `USB ${endpoint}` : `BT ${endpoint - USB_SLOT_COUNT}`} ${DIRECTION_LABELS[direction].icon}`;
+}
+
 export interface DeviceEntry {
   endpointIndex: number;
   label: string;

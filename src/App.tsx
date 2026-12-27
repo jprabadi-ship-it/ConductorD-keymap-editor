@@ -1,6 +1,6 @@
 import { useEffect, useState, useCallback, useRef } from 'react';
 import { useKeymapStore } from './store/useKeymapStore';
-import { ensureMacrosOnDevice, verifyMacrosOnDevice, isConnected, readKeymap, writeKeymapToDevice, saveChanges, setLayerProps, getDeviceInfo, getFirmwareInfo, requestUnlock, isUnlocked, getUnlockFailure, unlockFailureMessage, readMacrosFromDevice, adoptExistingBleConnection, onDeviceDisconnect, onDeviceReconnect, onActiveLayerChange, onKeyInputEvent, subscribeToInput, getRuntimeState, setKeyboardLayout, getBehaviorDisplayName, getCombosFromDevice, writeCombosToDevice, verifyDeviceState, isMacroBinding, macroSlotRef, findUnsyncedKeys, type UnsyncedKey } from './services/usbService';
+import { ensureMacrosOnDevice, mergeDeviceMacros, verifyMacrosOnDevice, isConnected, readKeymap, writeKeymapToDevice, saveChanges, setLayerProps, getDeviceInfo, getFirmwareInfo, requestUnlock, isUnlocked, getUnlockFailure, unlockFailureMessage, readMacrosFromDevice, adoptExistingBleConnection, onDeviceDisconnect, onDeviceReconnect, onActiveLayerChange, onKeyInputEvent, subscribeToInput, getRuntimeState, setKeyboardLayout, getBehaviorDisplayName, getCombosFromDevice, writeCombosToDevice, verifyDeviceState, isMacroBinding, macroSlotRef, findUnsyncedKeys, type UnsyncedKey } from './services/usbService';
 import { saveWriteBackup } from './services/writeBackups';
 import type { KeymapProject } from './types';
 import { isFirmwareVersionSupported, checkFirmwareUpdate, analyzeFirmwareConsistency, MIN_SUPPORTED_FW_VERSION } from './services/firmwareCompat';
@@ -250,19 +250,8 @@ function App() {
       });
       // Load firmware macros via RPC (with step data)
       const deviceMacros = await readMacrosFromDevice();
+      project.macros = mergeDeviceMacros(project.macros, deviceMacros);
       if (deviceMacros && deviceMacros.length > 0) {
-        // Merge, never replace: a macro that exists only in the editor (not
-        // yet written, or wiped from the device by a factory reset) must
-        // survive a Read. Replacing the list here silently deleted such
-        // macros -- and with them the only copy of their steps.
-        const onDevice = new Set(deviceMacros.map(m => m.name));
-        const editorOnly = project.macros
-          .filter(m => !onDevice.has(m.name))
-          .map(m => ({ ...m, deviceId: undefined, deviceSlot: undefined }));
-        project.macros = [...deviceMacros, ...editorOnly];
-        if (editorOnly.length > 0) {
-          debugLog('WRN', 'Editor', `Macros kept from the editor but absent on the device: ${editorOnly.map(m => m.name).join(', ')} -- they will be written on the next Write of a key that uses them`);
-        }
         // Re-map macro key labels: DT name → editor name
         for (const layer of project.layers) {
           for (const key of layer.keys) {
@@ -278,15 +267,6 @@ function App() {
           }
         }
         debugLog('INF', 'Editor', `Firmware macros loaded with steps: ${deviceMacros.map(m => `${m.name}(${m.bindings.length})`).join(', ')}`);
-      } else if (result.firmwareMacros?.length > 0) {
-        const fwMacros = result.firmwareMacros.map((m: any) => ({
-          name: m.name,
-          waitMs: 30,
-          tapMs: 30,
-          bindings: [],
-        }));
-        project.macros = fwMacros;
-        debugLog('INF', 'Editor', `Firmware macros loaded (no step data): ${fwMacros.map((m: any) => m.name).join(', ')}`);
       }
       // Combos: read after macros so binding labels referencing a macro
       // (&macro_name) resolve to the editor's friendly name, not the raw

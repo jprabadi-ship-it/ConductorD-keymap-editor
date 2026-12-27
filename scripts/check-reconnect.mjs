@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Checks that the editor follows a device whose behavior ids were renumbered
-// while it was away (settings_reset, firmware update), and never deletes
-// combos it could not convert.
+// while it was away (settings_reset, firmware update), never deletes combos it
+// could not convert, and never loses the editor's macros to a Read.
 //
 // Runs the real src/services/usbService.ts against a fake keyboard on
 // navigator.serial (same framing and protobuf as the firmware). The only thing
@@ -40,6 +40,8 @@ class FakeKeyboard {
     this.names = [...BEHAVIORS];
     this.macros = {}; // slot name -> { name, steps }
     this.combos = [];
+    this.gestures = {}; // endpoint * 4 + direction -> binding
+    this.gesturesEnabled = false;
     this.fail = new Set(); // RPCs answered with an error
     this.log = [];
     this.factoryKeymap();
@@ -145,6 +147,17 @@ class FakeKeyboard {
         this.macros[slot] = { name: a.macro.name, steps: a.macro.steps.map(s => ({ actionType: s.actionType, value: s.value })) };
         return 0;
       }
+      case 'getGestureConfig': {
+        const slots = Array.from({ length: 40 }, (_, i) => this.gestures[i]);
+        return { enabled: this.gesturesEnabled, endpointCount: 10, activeEndpoint: 0, hasOverride: slots.map(Boolean), overrides: slots.map(g => (g ? this.wire(g) : { behaviorId: 0, param1: 0, param2: 0 })) };
+      }
+      case 'setGestureEnabled': this.gesturesEnabled = a.enabled; return true;
+      case 'setGestureBinding': { // like the firmware: takes any id and says true
+        const slot = a.endpointIndex * 4 + a.direction;
+        if (a.clear) delete this.gestures[slot];
+        else this.gestures[slot] = this.unwire(a.binding);
+        return true;
+      }
     }
     return undefined;
   }
@@ -157,6 +170,8 @@ class FakeKeyboard {
   settingsReset() {
     this.names = ['Sticky Key', ...this.names];
     this.macros = {};
+    this.gestures = {};
+    this.gesturesEnabled = false;
     this.combos = [this.combo('factory', [17, 18], 'Momentary Layer', 5)];
     this.factoryKeymap();
   }
@@ -400,6 +415,94 @@ try {
     p.combos.splice(1, 1);
     const r = await usb.writeCombosToDevice(p.combos);
     check('removed on the device', r.ok && kb.combos.map(c => c.name).join() === 'scroll,click', comboList(kb));
+  });
+
+  await run('Read from a device without macros', async ({ usb, kb, connect, read, replug }) => {
+    await connect();
+    const p = await read();
+    await replug(() => kb.settingsReset());
+    const merged = usb.mergeDeviceMacros(p.macros, await usb.readMacrosFromDevice());
+    check('the macros of the editor keep their steps', merged.map(m => `${m.name}:${m.bindings.length}`).join() === 'hello:1,other:1', JSON.stringify(merged));
+    const ensured = await usb.ensureMacrosOnDevice(merged, ['hello']);
+    check('and can be written back', ensured.failed.length === 0 && Object.values(kb.macros).some(m => m.name === 'hello' && m.steps.length === 2), JSON.stringify(kb.macros));
+  });
+
+  for (const rpc of ['listAllMacros', 'getMacroData']) {
+    await run(`Read while ${rpc} keeps failing`, async ({ usb, kb, connect, read, replug }) => {
+      await connect();
+      const p = await read();
+      await replug(() => { kb.updateFirmware(); kb.fail.add(rpc); });
+      const merged = usb.mergeDeviceMacros(p.macros, await usb.readMacrosFromDevice());
+      check('the macros of the editor keep their steps', merged.map(m => `${m.name}:${m.bindings.length}`).join() === 'hello:1,other:1', JSON.stringify(merged));
+    });
+  }
+
+  await run('Read with macros on both sides', async ({ usb, connect, read }) => {
+    await connect();
+    const p = await read();
+    const editor = [{ ...p.macros[0], bindings: [] }, { name: 'mine', waitMs: 30, tapMs: 30, bindings: p.macros[1].bindings }];
+    const merged = usb.mergeDeviceMacros(editor, await usb.readMacrosFromDevice());
+    check('the device wins by name, the rest is kept', merged.map(m => `${m.name}:${m.bindings.length}`).join() === 'hello:1,other:1,mine:1', JSON.stringify(merged));
+  });
+
+  // USB 0 up = Cmd+A, BT 0 left = nothing at all, BT 1 down = J's hold-tap.
+  const GESTURES = {
+    0: { beh: 'Key Press', param1: 0x08070004, param2: 0 },
+    22: { beh: 'None', param1: 0, param2: 0 },
+    25: { beh: 'lt6_j', param1: 6, param2: KP + 0x0D },
+  };
+  const sameGestures = (kb, want) => JSON.stringify(Object.entries(kb.gestures)) === JSON.stringify(Object.entries(want));
+  // Through JSON, like the file it is kept in.
+  const backup = async usb => JSON.parse(JSON.stringify(await usb.collectDeviceSettingsSnapshot({ includeAllSlotProfiles: false })));
+
+  for (const [what, change] of [['same device', () => {}], ['firmware update', kb => kb.updateFirmware()], ['settings reset', kb => kb.settingsReset()]]) {
+    await run(`gesture backup, ${what}`, async ({ usb, kb, connect, replug }) => {
+      kb.gestures = { ...GESTURES };
+      kb.gesturesEnabled = true;
+      await connect();
+      const file = await backup(usb);
+      check('the backup is complete', usb.hasAllGestureNames?.(file), JSON.stringify(file.gestureConfig?.overrides[0]));
+      await replug(() => change(kb));
+      kb.gestures[3] = { beh: 'Key Press', param1: KP + 9, param2: 0 }; // set since; not in the backup
+      const r = await usb.applyDeviceSettingsSnapshot(file);
+      check('every gesture is what it was', sameGestures(kb, GESTURES) && kb.gesturesEnabled, JSON.stringify(kb.gestures));
+      check('restore reports success', r.ok && r.skippedGestures.length === 0, JSON.stringify(r));
+    });
+  }
+
+  await run('gesture backup made before names were kept', async ({ usb, kb, connect, replug }) => {
+    kb.gestures = { ...GESTURES };
+    kb.gesturesEnabled = true;
+    await connect();
+    const file = await backup(usb);
+    for (const o of file.gestureConfig.overrides) delete o.behaviorName;
+    await replug(() => kb.settingsReset());
+    kb.gestures = { 0: { beh: 'Key Press', param1: KP + 9, param2: 0 }, 3: { beh: 'Key Press', param1: KP + 9, param2: 0 } };
+    const r = await usb.applyDeviceSettingsSnapshot(file);
+    check('no gesture is written from a bare number', sameGestures(kb, { 0: { beh: 'Key Press', param1: KP + 9, param2: 0 } }), JSON.stringify(kb.gestures));
+    check('says which ones were not restored', r.ok === false && r.skippedGestures?.join() === '0,22,25', JSON.stringify(r));
+  });
+
+  await run('gesture whose behavior the new firmware lacks', async ({ usb, kb, connect, replug }) => {
+    kb.gestures = { ...GESTURES };
+    await connect();
+    const file = await backup(usb);
+    await replug(() => { kb.updateFirmware({ drop: 'lt6_j' }); kb.gestures = {}; });
+    const r = await usb.applyDeviceSettingsSnapshot(file);
+    check('the others are restored', sameGestures(kb, { 0: GESTURES[0], 22: GESTURES[22] }), JSON.stringify(kb.gestures));
+    check('says which one was not', r.ok === false && r.skippedGestures?.join() === '25', JSON.stringify(r));
+  });
+
+  await run('gestures while the behavior list keeps failing', async ({ usb, kb, connect, replug }) => {
+    kb.gestures = { ...GESTURES };
+    await connect();
+    const file = await backup(usb);
+    await replug(() => { kb.updateFirmware(); kb.fail.add('listAllBehaviors'); });
+    const r = await usb.applyDeviceSettingsSnapshot(file);
+    check('the gestures on the device are untouched', sameGestures(kb, GESTURES), JSON.stringify(kb.gestures));
+    check('restore is not a success', r.ok === false && r.skippedGestures?.length === 3, JSON.stringify(r));
+    const partial = await backup(usb);
+    check('a backup without the names says so', usb.hasAllGestureNames?.(partial) === false);
   });
 
   await run('US/JIS switch and audit across a reconnect', async ({ usb, audit, kb, connect, read }) => {

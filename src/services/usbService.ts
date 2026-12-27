@@ -1283,10 +1283,7 @@ export async function readKeymap(): Promise<any> {
     }
 
     const macroBehaviorIds = computeMacroBehaviorIds();
-    const firmwareMacros: { id: number; name: string }[] = [...macroBehaviorIds].map(id => ({
-      id, name: behaviorCache[id]?.displayName || `macro_${id}`,
-    }));
-    debugLog('INF', 'USB', `Firmware macros found: ${firmwareMacros.length} [${firmwareMacros.map(m => `${m.id}:${m.name}`).join(', ')}]`);
+    debugLog('INF', 'USB', `Non-standard behaviors found: ${macroBehaviorIds.size} [${[...macroBehaviorIds].map(id => `${id}:${behaviorCache[id]?.displayName}`).join(', ')}]`);
     debugLog('INF', 'USB', `Non-standard check: cache has ${Object.keys(behaviorCache).length} behaviors, standard set has ${STANDARD_BEHAVIORS.size} entries`);
 
     const resp = await sendRequest({ keymap: { getKeymap: true } });
@@ -1329,7 +1326,7 @@ export async function readKeymap(): Promise<any> {
       };
     });
 
-    return { layers, firmwareMacros, raw: keymap };
+    return { layers, raw: keymap };
   } catch (e: any) {
     debugLog('ERR', 'USB', `Read keymap failed: ${e.message}`);
     return null;
@@ -1981,6 +1978,63 @@ async function readHoldTapIds(): Promise<Map<string, number>> {
   return ids;
 }
 
+// The overrides with the name of each behavior, for a backup. Without a name
+// (hasAllGestureNames) an override cannot be restored: the number alone means
+// another behavior once the device has renumbered them.
+async function collectGestureConfig(): Promise<DeviceSettingsSnapshot['gestureConfig'] | null> {
+  const epoch = connectionEpoch;
+  const named = await ensureBehaviorsLoaded();
+  const config = await getGestureConfig();
+  // Names and numbers from two different connections do not belong together.
+  if (!config || !named || epoch !== connectionEpoch) return config;
+  return {
+    ...config,
+    overrides: config.overrides.map((o, i) => {
+      const behaviorName = config.hasOverride[i] ? getBehaviorDisplayName(o.behaviorId) : undefined;
+      return behaviorName === undefined ? o : { ...o, behaviorName };
+    }),
+  };
+}
+
+export function hasAllGestureNames(snapshot: DeviceSettingsSnapshot): boolean {
+  const g = snapshot.gestureConfig;
+  return !g || g.hasOverride.every((has, i) => !has || g.overrides[i]?.behaviorName !== undefined);
+}
+
+// Restores the per-output gestures by behavior name and returns the slots
+// (endpoint * 4 + direction) it left alone: the backup has no name for them
+// (made up to v0.38.81), this firmware has no such behavior, or its behaviors
+// could not be read. The firmware stores any number it is given and reports
+// success, so a doubtful one must not be sent.
+async function applyGestureConfig(
+  config: NonNullable<DeviceSettingsSnapshot['gestureConfig']>,
+  remember: (label: string, action: Promise<boolean>) => Promise<boolean>,
+): Promise<number[]> {
+  const skipped: number[] = [];
+  const directions = 4;
+  await remember('gesture enabled', setGestureEnabled(config.enabled));
+  for (let i = 0; i < config.hasOverride.length; i++) {
+    const endpointIndex = Math.floor(i / directions);
+    const direction = i % directions;
+    const label = `gesture ${endpointIndex}:${direction}`;
+    if (!config.hasOverride[i]) {
+      await remember(label, setGestureBinding(endpointIndex, direction, true));
+      continue;
+    }
+    const saved = config.overrides[i];
+    const name = saved?.behaviorName;
+    // Asked per slot: the device may have been replugged since the last one.
+    const behaviorId = name !== undefined && await ensureBehaviorsLoaded() ? behaviorIdByName(name) : undefined;
+    if (behaviorId === undefined) {
+      skipped.push(i);
+      await remember(`${label} (${name === undefined ? `the backup has only the number ${saved?.behaviorId}` : `behavior "${name}" not found on this device`})`, Promise.resolve(false));
+      continue;
+    }
+    await remember(label, setGestureBinding(endpointIndex, direction, false, { behaviorId, param1: saved.param1, param2: saved.param2 }));
+  }
+  return skipped;
+}
+
 async function collectHoldTaps(): Promise<NonNullable<DeviceSettingsSnapshot['holdTaps']>> {
   // These reads are refused while the device is locked.
   if (!isUnlocked()) await requestUnlock();
@@ -2084,7 +2138,6 @@ export async function collectDeviceSettingsSnapshot(options?: { includeAllSlotPr
     inertia,
     dragScale,
     osConfig,
-    gestureConfig,
   ] = await Promise.all([
     getDeviceInfo(),
     getTappingTerm(),
@@ -2098,13 +2151,14 @@ export async function collectDeviceSettingsSnapshot(options?: { includeAllSlotPr
     getInertia(),
     getDragScale(),
     getOsConfig(),
-    getGestureConfig(),
   ]);
 
   if (device) snapshot.device = device;
   if (tappingTerm !== null) snapshot.tappingTerm = tappingTerm;
   const holdTaps = await collectHoldTaps();
   if (holdTaps.length > 0) snapshot.holdTaps = holdTaps;
+  // After collectHoldTaps, which unlocks the device: names are refused before.
+  const gestureConfig = await collectGestureConfig();
   if (bluetoothProfiles) snapshot.bluetoothProfiles = bluetoothProfiles;
   if (usbSlots) snapshot.usbSlots = usbSlots;
   if (sensitivity || autoLayer || precisionScale || speedScale || accel || inertia || dragScale) {
@@ -2177,14 +2231,15 @@ export async function collectDeviceSettingsSnapshot(options?: { includeAllSlotPr
   return snapshot;
 }
 
-export async function applyDeviceSettingsSnapshot(snapshot: DeviceSettingsSnapshot): Promise<boolean> {
+// skippedGestures: see applyGestureConfig.
+export async function applyDeviceSettingsSnapshot(snapshot: DeviceSettingsSnapshot): Promise<{ ok: boolean; skippedGestures: number[] }> {
   if (!isConnected()) {
     debugLog('WRN', 'USB', 'Device settings import skipped: no device connected');
-    return false;
+    return { ok: false, skippedGestures: [] };
   }
   if (!isUnlocked() && !(await requestUnlock())) {
     debugLog('ERR', 'USB', 'Device settings import failed: device is locked');
-    return false;
+    return { ok: false, skippedGestures: [] };
   }
 
   let ok = true;
@@ -2309,21 +2364,7 @@ export async function applyDeviceSettingsSnapshot(snapshot: DeviceSettingsSnapsh
     await remember('per-device keymap overlay', setOsConfig(snapshot.osConfig.enabled, snapshot.osConfig.osMap));
   }
 
-  if (snapshot.gestureConfig) {
-    await remember('gesture enabled', setGestureEnabled(snapshot.gestureConfig.enabled));
-    const directions = 4;
-    for (let i = 0; i < snapshot.gestureConfig.hasOverride.length; i++) {
-      const endpointIndex = Math.floor(i / directions);
-      const direction = i % directions;
-      const hasOverride = snapshot.gestureConfig.hasOverride[i];
-      const binding = snapshot.gestureConfig.overrides[i];
-      if (hasOverride && binding) {
-        await remember(`gesture ${endpointIndex}:${direction}`, setGestureBinding(endpointIndex, direction, false, binding));
-      } else {
-        await remember(`gesture ${endpointIndex}:${direction}`, setGestureBinding(endpointIndex, direction, true));
-      }
-    }
-  }
+  const skippedGestures = snapshot.gestureConfig ? await applyGestureConfig(snapshot.gestureConfig, remember) : [];
 
   if (
     snapshot.tappingTerm !== undefined ||
@@ -2334,7 +2375,7 @@ export async function applyDeviceSettingsSnapshot(snapshot: DeviceSettingsSnapsh
   }
 
   debugLog(ok ? 'INF' : 'WRN', 'USB', ok ? 'Device settings imported' : 'Device settings import completed with warnings');
-  return ok;
+  return { ok, skippedGestures };
 }
 
 // --- Macro RPC ---
@@ -2683,6 +2724,26 @@ export async function readMacrosFromDevice(): Promise<import('../types').Macro[]
     debugLog('ERR', 'USB', `readMacrosFromDevice failed: ${e.message}`);
     return null;
   }
+}
+
+// The editor's macro list after a Read. Merge, never replace: a macro that
+// exists only in the editor (not yet written, or wiped from the device by a
+// factory reset) must survive, or the only copy of its steps is gone. That
+// includes a device with no macros at all and a read that failed (`device` is
+// null), which says nothing about what is on it.
+export function mergeDeviceMacros(
+  editor: import('../types').Macro[],
+  device: import('../types').Macro[] | null,
+): import('../types').Macro[] {
+  if (!device) return editor;
+  const onDevice = new Set(device.map(m => m.name));
+  const editorOnly = editor
+    .filter(m => !onDevice.has(m.name))
+    .map(m => ({ ...m, deviceId: undefined, deviceSlot: undefined }));
+  if (editorOnly.length > 0) {
+    debugLog('WRN', 'Editor', `Macros kept from the editor but absent on the device: ${editorOnly.map(m => m.name).join(', ')} -- they will be written on the next Write of a key that uses them`);
+  }
+  return [...device, ...editorOnly];
 }
 
 // Firmware's MAX_MACRO_STEPS (macro_subsystem.c) and the wire protocol's
