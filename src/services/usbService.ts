@@ -1481,7 +1481,8 @@ export async function getFirmwareInfo(): Promise<{ self: FirmwareUnitInfo; perip
 export async function getKeyRepeatEnabled(): Promise<boolean | null> {
   try {
     const resp = await sendRequest({ core: { getKeyRepeatEnabled: true } });
-    return resp.core?.getKeyRepeatEnabled === true;
+    // Unreadable is not OFF: a backup would record it as such.
+    return resp.core ? resp.core.getKeyRepeatEnabled === true : null;
   } catch (e: any) {
     debugLog('ERR', 'USB', `getKeyRepeatEnabled failed: ${e.message}`);
     return null;
@@ -1490,7 +1491,11 @@ export async function getKeyRepeatEnabled(): Promise<boolean | null> {
 
 export async function setKeyRepeatEnabled(enabled: boolean): Promise<boolean> {
   try {
-    await sendRequest({ core: { setKeyRepeatEnabled: { enabled } } });
+    const resp = await sendRequest({ core: { setKeyRepeatEnabled: { enabled } } });
+    if (resp.core?.setKeyRepeatEnabled !== true) {
+      debugLog('ERR', 'USB', 'setKeyRepeatEnabled was not accepted');
+      return false;
+    }
     debugLog('INF', 'USB', `Key repeat emulation ${enabled ? 'enabled' : 'disabled'}`);
     return true;
   } catch (e: any) {
@@ -2138,6 +2143,7 @@ export async function collectDeviceSettingsSnapshot(options?: { includeAllSlotPr
     inertia,
     dragScale,
     osConfig,
+    keyRepeat,
   ] = await Promise.all([
     getDeviceInfo(),
     getTappingTerm(),
@@ -2151,10 +2157,12 @@ export async function collectDeviceSettingsSnapshot(options?: { includeAllSlotPr
     getInertia(),
     getDragScale(),
     getOsConfig(),
+    getKeyRepeatEnabled(),
   ]);
 
   if (device) snapshot.device = device;
   if (tappingTerm !== null) snapshot.tappingTerm = tappingTerm;
+  if (keyRepeat !== null) snapshot.keyRepeat = keyRepeat;
   const holdTaps = await collectHoldTaps();
   if (holdTaps.length > 0) snapshot.holdTaps = holdTaps;
   // After collectHoldTaps, which unlocks the device: names are refused before.
@@ -2257,6 +2265,11 @@ export async function applyDeviceSettingsSnapshot(snapshot: DeviceSettingsSnapsh
   }
 
   if (snapshot.holdTaps) await applyHoldTaps(snapshot.holdTaps, remember);
+
+  // The device saves this one itself, to flash: write only a change.
+  if (snapshot.keyRepeat !== undefined && await getKeyRepeatEnabled() !== snapshot.keyRepeat) {
+    await remember('key repeat', setKeyRepeatEnabled(snapshot.keyRepeat));
+  }
 
   if (snapshot.bluetoothProfiles?.profiles) {
     for (let i = 0; i < snapshot.bluetoothProfiles.profiles.length; i++) {

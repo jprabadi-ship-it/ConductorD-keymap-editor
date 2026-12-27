@@ -42,6 +42,7 @@ class FakeKeyboard {
     this.combos = [];
     this.gestures = {}; // endpoint * 4 + direction -> binding
     this.gesturesEnabled = false;
+    this.keyRepeat = false;
     this.fail = new Set(); // RPCs answered with an error
     this.log = [];
     this.factoryKeymap();
@@ -151,6 +152,8 @@ class FakeKeyboard {
         const slots = Array.from({ length: 40 }, (_, i) => this.gestures[i]);
         return { enabled: this.gesturesEnabled, endpointCount: 10, activeEndpoint: 0, hasOverride: slots.map(Boolean), overrides: slots.map(g => (g ? this.wire(g) : { behaviorId: 0, param1: 0, param2: 0 })) };
       }
+      case 'getKeyRepeatEnabled': return this.keyRepeat;
+      case 'setKeyRepeatEnabled': this.keyRepeat = a.enabled; return true;
       case 'setGestureEnabled': this.gesturesEnabled = a.enabled; return true;
       case 'setGestureBinding': { // like the firmware: takes any id and says true
         const slot = a.endpointIndex * 4 + a.direction;
@@ -172,6 +175,7 @@ class FakeKeyboard {
     this.macros = {};
     this.gestures = {};
     this.gesturesEnabled = false;
+    this.keyRepeat = false;
     this.combos = [this.combo('factory', [17, 18], 'Momentary Layer', 5)];
     this.factoryKeymap();
   }
@@ -481,6 +485,45 @@ try {
       const r = await usb.applyDeviceSettingsSnapshot(file);
       check('every gesture is what it was', sameGestures(kb, GESTURES) && kb.gesturesEnabled, JSON.stringify(kb.gestures));
       check('restore reports success', r.ok && r.skippedGestures.length === 0, JSON.stringify(r));
+    });
+  }
+
+  for (const saved of [true, false]) {
+    await run(`key repeat backup, ${saved ? 'on' : 'off'}`, async ({ usb, kb, connect, replug }) => {
+      const writes = () => kb.log.filter(rpc => rpc === 'setKeyRepeatEnabled').length;
+      const restore = async file => { kb.log = []; return (await usb.applyDeviceSettingsSnapshot(file)).ok; };
+      kb.keyRepeat = saved;
+      await connect();
+      const file = await backup(usb);
+      check('the backup has it', file.keyRepeat === saved, JSON.stringify(file.keyRepeat));
+      check('nothing is written when it is the same', await restore(file) && writes() === 0, `${writes()} writes`);
+      await replug(() => kb.settingsReset());
+      kb.keyRepeat = !saved;
+      check('it is restored', await restore(file) && kb.keyRepeat === saved && writes() === 1, `${kb.keyRepeat}, ${writes()} writes`);
+
+      kb.keyRepeat = !saved;
+      const { keyRepeat: _, ...old } = file;
+      check('a file without it leaves the device alone', await restore(old) && kb.keyRepeat === !saved && writes() === 0, `${kb.keyRepeat}`);
+      kb.fail.add('getKeyRepeatEnabled');
+      check('it is written when the present value cannot be read', await restore(file) && kb.keyRepeat === saved, `${kb.keyRepeat}`);
+      kb.fail.delete('getKeyRepeatEnabled');
+      kb.keyRepeat = !saved;
+      const handle = kb.handle;
+      kb.handle = function (rpc, a) { return rpc === 'setKeyRepeatEnabled' ? false : handle.call(this, rpc, a); };
+      check('an answer of "no" is not a success', await restore(file) === false);
+      kb.handle = handle;
+      const answer = kb.answer;
+      kb.answer = function (req) {
+        if (!req.core || !Object.hasOwn(req.core, 'getKeyRepeatEnabled')) return answer.call(this, req);
+        const body = Response.encode(Response.fromObject({ requestResponse: { requestId: req.requestId } })).finish();
+        this.push(new Uint8Array([SOF, ...[...body].flatMap(b => (b >= SOF && b <= EOF ? [ESC, b] : [b])), EOF]));
+      };
+      check('an empty answer is left out, not saved as off', !('keyRepeat' in await backup(usb)));
+      kb.answer = answer;
+      kb.fail.add('setKeyRepeatEnabled');
+      check('a refused write is not a success', await restore(file) === false);
+      kb.fail.add('getKeyRepeatEnabled');
+      check('unreadable is left out, not saved as off', !('keyRepeat' in await backup(usb)));
     });
   }
 

@@ -98,12 +98,14 @@ export function TimingConfig({ store, connected }: Props) {
   const [keyRepeatEnabled, setKeyRepeatEnabledState] = useState(false);
   const [keyRepeatStatus, setKeyRepeatStatus] = useState<LoadStatus>('offline');
   const [keyRepeatBusy, setKeyRepeatBusy] = useState(false);
+  const [keyRepeatReload, setKeyRepeatReload] = useState(0);
 
   useEffect(() => {
     const reloadAll = () => {
       setTtReload(n => n + 1);
       setHoldTapReload(n => n + 1);
       setFlavorReload(n => n + 1);
+      setKeyRepeatReload(n => n + 1);
     };
     window.addEventListener('device-settings-imported', reloadAll);
     return () => window.removeEventListener('device-settings-imported', reloadAll);
@@ -148,7 +150,7 @@ export function TimingConfig({ store, connected }: Props) {
       }
     })();
     return () => { cancelled = true; };
-  }, [connected]);
+  }, [connected, keyRepeatReload]);
 
   const toggleKeyRepeat = async () => {
     if (!isConnected()) { debugLog('WRN', 'Timing', 'Not connected'); return; }
@@ -461,7 +463,7 @@ export function TimingConfig({ store, connected }: Props) {
 
       <div className="save-actions">
         <button className="btn btn-primary" style={{ flex: 1 }} onClick={handleSave} disabled={!connected}>デバイスに保存</button>
-        <button className="btn btn-outline" style={{ flex: 1 }} onClick={() => setTtReload(n => n + 1)} disabled={!connected || ttStatus === 'loading'}>再読込</button>
+        <button className="btn btn-outline" style={{ flex: 1 }} onClick={() => { setTtReload(n => n + 1); setKeyRepeatReload(n => n + 1); }} disabled={!connected || ttStatus === 'loading'}>再読込</button>
       </div>
       <div className="save-note">
         この設定はデバイスのFlashメモリに保存され、再起動後も維持されます。

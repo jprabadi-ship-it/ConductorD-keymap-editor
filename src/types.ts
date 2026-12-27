@@ -153,6 +153,9 @@ export interface DeviceSettingsSnapshot {
     positions?: number[] | null;
     flavor?: number | null;
   }[];
+  // Keyboard-side key repeat. Missing = could not be read, or a backup made
+  // before v0.38.83: a restore leaves the device as it is.
+  keyRepeat?: boolean;
   bluetoothProfiles?: {
     profiles: { name: string; connected?: boolean }[];
     activeIndex?: number;
