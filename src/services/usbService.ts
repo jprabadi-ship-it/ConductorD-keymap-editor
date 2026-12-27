@@ -3480,7 +3480,7 @@ export async function writeKeymapToDevice(layers: Layer[], dirtyKeys?: Set<strin
       // written, or a factory reset left &none behind. The dirty set only
       // knows about edits made in the editor, so it misses that case (seen
       // live on hardware: layer 6 position 26 resolving to "none" while the
-      // editor showed &m_master).
+      // editor showed a macro).
       // Only for a key that is still a macro key: switching its Type (to
       // None, Trans, ...) keeps the old `&name` in keyCode, and such a key
       // would otherwise be rewritten on every Write.

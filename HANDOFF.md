@@ -62,7 +62,7 @@
 26: Transparent
 18: Bluetooth
 19: Bootloader
-27-30: ファームウェアマクロ (m_cmd_sp_1, m_pws_1, m_vol_dn, m_vol_up)
+27-30: ファームウェアマクロ
 ```
 
 ### HID Usage Code エンコーディング
