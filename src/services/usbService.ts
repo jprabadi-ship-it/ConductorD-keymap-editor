@@ -2438,7 +2438,9 @@ export async function getMacroData(macroId: number): Promise<DeviceMacroData | n
       if (actionType === 3) return { action: 'waitMs' as const, value };
       return { action: 'keyPress' as const, value };
     });
-    debugLog('INF', 'USB', `getMacroData(${macroId}): "${macro.name}", ${steps.length} steps: ${steps.map(s => `${s.action}=0x${s.value.toString(16)}`).join(', ')}`);
+    // Never log the steps: a macro may type a password, and people paste this
+    // console into bug reports.
+    debugLog('INF', 'USB', `getMacroData(${macroId}): "${macro.name}", ${steps.length} steps`);
     return { id: macro.id ?? macroId, name: macro.name ?? '', steps, waitMs: macro.waitMs ?? 0, tapMs: macro.tapMs ?? 0 };
   } catch (e: any) {
     debugLog('ERR', 'USB', `getMacroData failed: ${e.message}`);

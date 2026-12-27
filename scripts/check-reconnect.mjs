@@ -199,7 +199,21 @@ function check(what, ok, detail = '') {
   if (!ok) failures.push(`${scenario}: ${what}${detail ? ` -- ${detail}` : ''}`);
 }
 
-const server = await createServer({ root: ROOT, configFile: false, logLevel: 'silent', server: { middlewareMode: true, hmr: false, ws: false }, appType: 'custom', optimizeDeps: { noDiscovery: true } });
+// Every line the editor would show in its console (and its Copy button).
+const logLines = [];
+globalThis.__captureLog = message => logLines.push(message);
+const captureLog = {
+  name: 'capture-log',
+  enforce: 'pre',
+  transform(code, id) {
+    if (!id.includes('/DebugConsole.tsx')) return;
+    const hook = 'globalLog(level, source, message);';
+    if (!code.includes(hook)) throw new Error('DebugConsole.tsx changed: debugLog cannot be captured');
+    return code.replace(hook, `${hook} globalThis.__captureLog(message);`);
+  },
+};
+
+const server = await createServer({ root: ROOT, configFile: false, plugins: [captureLog], logLevel: 'silent', server: { middlewareMode: true, hmr: false, ws: false }, appType: 'custom', optimizeDeps: { noDiscovery: true } });
 
 async function run(name, body) {
   scenario = name;
@@ -503,6 +517,20 @@ try {
     check('restore is not a success', r.ok === false && r.skippedGestures?.length === 3, JSON.stringify(r));
     const partial = await backup(usb);
     check('a backup without the names says so', usb.hasAllGestureNames?.(partial) === false);
+  });
+
+  // A macro may type a password, and the console is copied into bug reports.
+  await run('macro contents stay out of the console', async ({ usb, kb, connect, read, replug }) => {
+    const secret = [0x64, 0x65].flatMap(k => [{ actionType: 1, value: KP + k }, { actionType: 2, value: KP + k }]);
+    kb.macros.m_dyn_0 = { name: 'hello', steps: secret };
+    logLines.length = 0;
+    await connect();
+    const p = await read();
+    await replug(() => kb.settingsReset());
+    await usb.ensureMacrosOnDevice(p.macros, ['hello']);
+    check('the macro was read and written', Object.values(kb.macros).some(m => m.name === 'hello' && m.steps.length === 4), JSON.stringify(kb.macros));
+    check('the console names the macro', logLines.some(l => l.includes('getMacroData') && l.includes('"hello", 4 steps')));
+    check('the console shows none of its keys', !logLines.some(l => /7006[45]|4588(52|53)|keyPress|keyRelease/i.test(l)), logLines.find(l => /7006[45]|4588(52|53)|keyPress|keyRelease/i.test(l)));
   });
 
   await run('US/JIS switch and audit across a reconnect', async ({ usb, audit, kb, connect, read }) => {
